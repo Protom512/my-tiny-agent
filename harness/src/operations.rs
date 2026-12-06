@@ -384,6 +384,18 @@ mod tests {
         std::env::temp_dir().join(format!("harness-ops-{}", Uuid::new_v4()))
     }
 
+    /// Entries exchange results through `LAB_RESULT_FILE` (harness-design.md 8.4), never stdout.
+    const ORACLE_CMD: &str = "@echo off\r\ncopy /Y result.json \"%LAB_RESULT_FILE%\" >nul\r\n";
+    const GATE_CMD: &str = concat!(
+        "@echo off\r\n",
+        "if exist broken (\r\n",
+        "  echo {\"schemaVersion\":1,\"gate\":{\"status\":\"fail\",\"failures\":[\"broken marker present\"]}} > \"%LAB_RESULT_FILE%\"\r\n",
+        "  exit /b 0\r\n",
+        ")\r\n",
+        "echo {\"schemaVersion\":1,\"gate\":{\"status\":\"pass\",\"failures\":[]}} > \"%LAB_RESULT_FILE%\"\r\n",
+        "exit /b 0\r\n"
+    );
+
     fn subject_repo(root: &Path) -> String {
         fs::create_dir_all(root).unwrap();
         git::run(root, &["init", "--quiet"]).unwrap();
@@ -394,7 +406,10 @@ mod tests {
             r#"{"schemaVersion":1,"metrics":[{"name":"ms","value":100.0,"direction":"lower"}]}"#,
         )
         .unwrap();
-        git::run(root, &["add", "result.json"]).unwrap();
+        fs::write(root.join("oracle.cmd"), ORACLE_CMD).unwrap();
+        fs::write(root.join("gate.cmd"), GATE_CMD).unwrap();
+        fs::write(root.join(".gitattributes"), "*.cmd text eol=crlf\n").unwrap();
+        git::run(root, &["add", "result.json", "oracle.cmd", "gate.cmd", ".gitattributes"]).unwrap();
         git::run(root, &["commit", "--quiet", "-m", "base"]).unwrap();
         git::head(root).unwrap()
     }
@@ -421,12 +436,12 @@ mod tests {
                 "maxRelativeSpread": 0.1
             },
             "oracle": {
-                "command": ["cmd", "/C", "type", "result.json"],
+                "command": ["cmd", "/D", "/Q", "/C", "oracle.cmd"],
                 "timeoutSec": 10,
                 "network": "offline",
                 "modelState": "unloaded"
             },
-            "gate": { "command": ["cmd", "/C", "exit", "0"], "timeoutSec": 10 }
+            "gate": { "command": ["cmd", "/D", "/Q", "/C", "gate.cmd"], "timeoutSec": 10 }
         });
         fs::write(path, serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
     }
@@ -463,6 +478,34 @@ mod tests {
         assert_eq!(git::head(&subject).unwrap(), candidate);
         let state = Lab::new(&lab).state().unwrap();
         assert!(state.current_generation.is_none());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// An improved metric with a failing gate is reject(gate): exit 0 plus `gate.status = fail`.
+    #[test]
+    fn gate_failure_is_reject_gate() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        let work = Lab::new(&lab).work();
+        fs::write(
+            work.join("result.json"),
+            r#"{"schemaVersion":1,"metrics":[{"name":"ms","value":50.0,"direction":"lower"}]}"#,
+        )
+        .unwrap();
+        fs::write(work.join("broken"), "").unwrap();
+        let candidate = git::commit_all(&work, "halve ms but break the gate").unwrap().unwrap();
+
+        let evaluation = evaluate(&spec_path, &lab, Some(&candidate)).unwrap();
+        assert_eq!(evaluation.verdict, Verdict::RejectGate);
+        let state = Lab::new(&lab).state().unwrap();
+        assert_eq!(state.candidates[&evaluation.candidate].status, Verdict::RejectGate.into());
 
         fs::remove_dir_all(root).unwrap();
     }

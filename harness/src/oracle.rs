@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use harness_core::Result;
 
 use crate::job::{Job, Limits};
-use crate::spec::{Network, OracleSpec};
+use crate::spec::Network;
 
 /// Environment that survives the allowlist. Discovery and toolchain variables only.
 const BASE_ENV: &[&str] = &[
@@ -121,15 +121,42 @@ pub fn execute(
     })
 }
 
-pub fn execute_oracle(spec: &OracleSpec, cwd: &Path) -> Result<RawRun> {
-    execute(
-        &spec.command,
-        cwd,
-        &spec.env,
-        spec.network,
-        spec.timeout_sec,
-        Limits::default(),
-    )
+/// One oracle or gate run plus the result file it wrote.
+pub struct EntryRun {
+    pub run: RawRun,
+    /// Bytes the entry wrote to `LAB_RESULT_FILE`. None when it wrote nothing.
+    pub result: Option<Vec<u8>>,
+}
+
+/// Environment variable naming the file an entry writes its result JSON to (harness-design.md 8.4).
+pub const RESULT_FILE_ENV: &str = "LAB_RESULT_FILE";
+
+/// Run one entry under the result-file contract: the result is the JSON written to `LAB_RESULT_FILE`.
+/// stdout and stderr are evidence only. A leftover file is removed before and after the run, so a
+/// missing file always means this run wrote nothing.
+pub fn run_entry(
+    argv: &[String],
+    env: &BTreeMap<String, String>,
+    network: Network,
+    timeout_sec: u64,
+    cwd: &Path,
+    result_file: &Path,
+) -> Result<EntryRun> {
+    remove_if_present(result_file)?;
+    let mut env = env.clone();
+    env.insert(RESULT_FILE_ENV.into(), result_file.to_string_lossy().into_owned());
+    let run = execute(argv, cwd, &env, network, timeout_sec, Limits::default())?;
+    let result = std::fs::read(result_file).ok();
+    remove_if_present(result_file)?;
+    Ok(EntryRun { run, result })
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn read_all(mut source: impl Read) -> std::io::Result<Vec<u8>> {

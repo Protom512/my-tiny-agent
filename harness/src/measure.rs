@@ -1,16 +1,16 @@
 //! Turn repeated oracle runs and one gate run into a measurement or a non-measured verdict.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use harness_core::blob::BlobStore;
 use harness_core::judge::BaselineStats;
 use harness_core::result::{
-    GateResult, GateStatus, Metric, OracleResult, Timing, SCHEMA_VERSION,
+    GateResult, Metric, OracleResult, Timing, SCHEMA_VERSION,
 };
 use harness_core::Result;
+use serde::Deserialize;
 
-use crate::job::Limits;
 use crate::oracle::{self, RawRun};
 use crate::spec::Spec;
 
@@ -73,6 +73,19 @@ pub fn baseline(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<BaselineO
     })
 }
 
+/// The gate entry's result file. The status must be stated; a missing `gate` is not a pass.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GateFile {
+    schema_version: u32,
+    gate: GateResult,
+}
+
+/// Where an entry writes its result. Inside `.git` so a leftover never makes the work tree dirty.
+fn result_file(work: &Path) -> PathBuf {
+    work.join(".git").join("tiny-agent-result.json")
+}
+
 /// Run the oracle `reps` times and the gate once.
 pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
     let collected = match collect(spec, work, blobs)? {
@@ -88,27 +101,24 @@ pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
         mut evidence,
     } = collected;
 
-    let gate_run = oracle::execute(
+    let gate_entry = oracle::run_entry(
         &spec.gate.command,
-        work,
         &spec.gate.env,
         spec.oracle.network,
         spec.gate.timeout_sec,
-        Limits::default(),
+        work,
+        &result_file(work),
     )?;
+    let gate_run = gate_entry.run;
     evidence.gate_stdout = blobs.put(&gate_run.stdout)?;
     evidence.gate_stderr = blobs.put(&gate_run.stderr)?;
 
     if let Some(reason) = execution_failure(&gate_run, "gate", spec.gate.timeout_sec) {
         return Ok(Outcome::Crash { reason, evidence });
     }
-    let gate = if gate_run.exit_code == Some(0) {
-        GateResult { status: GateStatus::Pass, failures: Vec::new() }
-    } else {
-        GateResult {
-            status: GateStatus::Fail,
-            failures: vec![format!("gate exited with {:?}", gate_run.exit_code)],
-        }
+    let gate = match gate_result(gate_entry.result.as_deref()) {
+        Ok(gate) => gate,
+        Err(reason) => return Ok(Outcome::Invalid { reason, evidence }),
     };
 
     Ok(Outcome::Measured(Measurement {
@@ -123,13 +133,36 @@ pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
     }))
 }
 
+/// The gate decides with exit 0 plus `gate.status` (harness-design.md 8.4). The oracle's own `gate`
+/// field is not consulted: the gate entry is the only judge of correctness.
+fn gate_result(file: Option<&[u8]>) -> std::result::Result<GateResult, String> {
+    let bytes = file.ok_or("gate wrote no result file to LAB_RESULT_FILE")?;
+    let parsed: GateFile = serde_json::from_slice(bytes)
+        .map_err(|error| format!("gate result file is not a result JSON: {error}"))?;
+    if parsed.schema_version != SCHEMA_VERSION {
+        return Err(format!(
+            "unsupported result schemaVersion {} (expected {})",
+            parsed.schema_version, SCHEMA_VERSION
+        ));
+    }
+    Ok(parsed.gate)
+}
+
 fn collect(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<CollectOutcome> {
     let mut evidence = Evidence::default();
     let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut shapes: BTreeMap<String, Metric> = BTreeMap::new();
 
     for _ in 0..spec.objective.reps {
-        let run = oracle::execute_oracle(&spec.oracle, work)?;
+        let entry = oracle::run_entry(
+            &spec.oracle.command,
+            &spec.oracle.env,
+            spec.oracle.network,
+            spec.oracle.timeout_sec,
+            work,
+            &result_file(work),
+        )?;
+        let run = entry.run;
         evidence.oracle_stdout.push(blobs.put(&run.stdout)?);
         evidence.oracle_stderr.push(blobs.put(&run.stderr)?);
         evidence.duration_ms += run.duration_ms;
@@ -137,11 +170,20 @@ fn collect(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<CollectOutcome
         if let Some(reason) = execution_failure(&run, "oracle", spec.oracle.timeout_sec) {
             return Ok(CollectOutcome::Crash { reason, evidence });
         }
-        let result: OracleResult = match serde_json::from_slice(&run.stdout) {
+        let bytes = match entry.result.as_deref() {
+            Some(bytes) => bytes,
+            None => {
+                return Ok(CollectOutcome::Invalid {
+                    reason: "oracle wrote no result file to LAB_RESULT_FILE".into(),
+                    evidence,
+                });
+            }
+        };
+        let result: OracleResult = match serde_json::from_slice(bytes) {
             Ok(result) => result,
             Err(error) => {
                 return Ok(CollectOutcome::Invalid {
-                    reason: format!("oracle stdout is not a result JSON: {error}"),
+                    reason: format!("oracle result file is not a result JSON: {error}"),
                     evidence,
                 });
             }
@@ -223,4 +265,115 @@ fn check_metric_shape(
         return Err("metric set changed between repetitions".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_core::result::GateStatus;
+    use std::fs;
+
+    /// Improved metric: the oracle copies it to `LAB_RESULT_FILE`.
+    const ORACLE_CMD: &str = "@echo off\r\ncopy /Y result.json \"%LAB_RESULT_FILE%\" >nul\r\n";
+    const GATE_FAIL_CMD: &str = concat!(
+        "@echo off\r\n",
+        "echo {\"schemaVersion\":1,\"gate\":{\"status\":\"fail\",\"failures\":[\"always fails\"]}} > \"%LAB_RESULT_FILE%\"\r\n",
+        "exit /b 0\r\n"
+    );
+    const GATE_SILENT_CMD: &str =
+        "@echo off\r\necho {\"schemaVersion\":1} > \"%LAB_RESULT_FILE%\"\r\nexit /b 0\r\n";
+
+    fn work_dir() -> PathBuf {
+        let work = std::env::temp_dir().join(format!("harness-measure-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(work.join(".git")).unwrap();
+        fs::write(
+            work.join("result.json"),
+            r#"{"schemaVersion":1,"metrics":[{"name":"ms","value":50.0,"direction":"lower"}]}"#,
+        )
+        .unwrap();
+        for (name, body) in [
+            ("oracle.cmd", ORACLE_CMD),
+            ("gate-fail.cmd", GATE_FAIL_CMD),
+            ("gate-silent.cmd", GATE_SILENT_CMD),
+        ] {
+            fs::write(work.join(name), body).unwrap();
+        }
+        work
+    }
+
+    fn spec(oracle_command: &[&str], gate_command: &[&str]) -> Spec {
+        let argv = |values: &[&str]| -> Vec<String> {
+            values.iter().map(|value| value.to_string()).collect()
+        };
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "generation": {
+                "class": "tune",
+                "baseCommit": "unused",
+                "budget": { "maxIterations": 10, "maxSeconds": 60, "maxTokens": 1000, "revisionCap": 2 },
+                "scope": { "universe": ["result.json"], "current": ["result.json"] }
+            },
+            "objective": {
+                "metric": "ms", "direction": "lower", "reps": 3,
+                "minEffect": 0.02, "maxRelativeSpread": 0.1
+            },
+            "oracle": {
+                "command": argv(oracle_command), "timeoutSec": 10, "network": "offline",
+                "modelState": "unloaded"
+            },
+            "gate": { "command": argv(gate_command), "timeoutSec": 10 }
+        }))
+        .unwrap()
+    }
+
+    fn measure_in(oracle_command: &[&str], gate_command: &[&str]) -> Result<Outcome> {
+        let work = work_dir();
+        let outcome = measure(
+            &spec(oracle_command, gate_command),
+            &work,
+            &BlobStore::new(work.join("blobs")),
+        );
+        assert!(!result_file(&work).exists(), "result file must not linger");
+        fs::remove_dir_all(&work).unwrap();
+        outcome
+    }
+
+    const ORACLE: &[&str] = &["cmd", "/D", "/Q", "/C", "oracle.cmd"];
+
+    #[test]
+    fn gate_status_fail_is_measured_not_crashed() {
+        let outcome = measure_in(ORACLE, &["cmd", "/D", "/Q", "/C", "gate-fail.cmd"]).unwrap();
+        let Outcome::Measured(measurement) = outcome else {
+            panic!("expected a measurement");
+        };
+        assert_eq!(measurement.result.gate.status, GateStatus::Fail);
+        assert_eq!(measurement.result.gate.failures, ["always fails"]);
+    }
+
+    #[test]
+    fn gate_nonzero_exit_is_a_crash() {
+        let outcome = measure_in(ORACLE, &["cmd", "/D", "/Q", "/C", "exit", "3"]).unwrap();
+        let Outcome::Crash { reason, .. } = outcome else {
+            panic!("expected a crash");
+        };
+        assert_eq!(reason, "gate exited with Some(3)");
+    }
+
+    #[test]
+    fn gate_without_a_stated_status_is_invalid() {
+        let outcome = measure_in(ORACLE, &["cmd", "/D", "/Q", "/C", "gate-silent.cmd"]).unwrap();
+        let Outcome::Invalid { reason, .. } = outcome else {
+            panic!("expected an invalid verdict");
+        };
+        assert!(reason.contains("missing field `gate`"), "{reason}");
+    }
+
+    #[test]
+    fn oracle_stdout_is_evidence_only() {
+        let outcome = measure_in(&["cmd", "/D", "/Q", "/C", "type", "result.json"], &["cmd", "/D", "/Q", "/C", "exit", "0"]).unwrap();
+        let Outcome::Invalid { reason, .. } = outcome else {
+            panic!("expected an invalid verdict");
+        };
+        assert_eq!(reason, "oracle wrote no result file to LAB_RESULT_FILE");
+    }
 }
