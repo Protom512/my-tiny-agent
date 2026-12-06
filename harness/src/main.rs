@@ -114,8 +114,9 @@ fn propose(args: &[String]) -> harness_core::Result<ExitCode> {
 fn loop_command(args: &[String]) -> harness_core::Result<ExitCode> {
     let spec = flag(args, "--spec")?;
     let lab = flag(args, "--lab")?;
-    // The task is needed before anything runs, closed generation or not.
-    let task = flag(args, "--task")?;
+    // The options are checked before the `--task` file (harness-design.md 8.3): a `--runs`
+    // or `--wait` value that is missing or not accepted is a usage error even when `--task`
+    // is missing too.
     let (runs, wait) =
         match (optional_count(args, "--runs", 1), optional_count(args, "--wait", 0)) {
             (Ok(runs), Ok(wait)) => (runs, wait),
@@ -124,6 +125,8 @@ fn loop_command(args: &[String]) -> harness_core::Result<ExitCode> {
                 return Ok(ExitCode::from(2));
             }
         };
+    // The task is needed before anything runs, closed generation or not.
+    let task = flag(args, "--task")?;
     let outcome = match operations::loop_propose(
         &PathBuf::from(&spec),
         &PathBuf::from(&lab),
@@ -354,19 +357,70 @@ fn has(args: &[String], name: &str) -> bool {
 }
 
 /// A whole-number option (`--runs` at least 1, `--wait` at least 0 seconds). A value the
-/// option does not accept is a usage error: the message names the option.
+/// option does not accept — including no value at all — is a usage error: the message
+/// names the option. An option that is absent means no limit, so `None`.
 fn optional_count(
     args: &[String],
     name: &str,
     minimum: u64,
 ) -> Result<Option<u64>, String> {
-    match optional_flag(args, name) {
-        Some(value) => match value.parse::<u64>() {
-            Ok(count) if count >= minimum => Ok(Some(count)),
-            _ => Err(format!(
-                "{name} needs a whole number of {minimum} or more"
-            )),
-        },
-        None => Ok(None),
+    // `optional_flag` reads an option without a value as absent; look the position up to
+    // tell the two apart, because only an absent option is no limit.
+    let index = match args.iter().position(|arg| arg == name) {
+        Some(index) => index,
+        None => return Ok(None),
+    };
+    let count = args
+        .get(index + 1)
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|&count| count >= minimum);
+    match count {
+        Some(count) => Ok(Some(count)),
+        None => Err(format!("{name} needs a whole number of {minimum} or more")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// `--runs` or `--wait` given without a value is a usage error naming the option
+    /// (exit 2), not a missing option.
+    #[test]
+    fn loop_usage_error_for_an_option_without_a_value() {
+        for (option, minimum) in [("--runs", 1u64), ("--wait", 0)] {
+            let message = optional_count(&args(&[option]), option, minimum).unwrap_err();
+            assert!(message.contains(option), "{message}");
+        }
+
+        // At the command the loop stops at once with exit 2, nothing on stdout.
+        for option in ["--runs", "--wait"] {
+            let code = loop_command(&args(&[
+                "--spec", "s.json", "--lab", "lab", "--task", "t.md", option,
+            ]))
+            .unwrap();
+            assert_eq!(code, ExitCode::from(2));
+        }
+    }
+
+    /// The options are checked before `--task`: an invalid value is a usage error even when
+    /// `--task` is missing too, and a missing `--task` alone is still a failure naming it.
+    #[test]
+    fn loop_checks_its_options_before_the_task() {
+        // `--runs 0` without `--task`: the wrong value is the usage error.
+        let code =
+            loop_command(&args(&["--spec", "s.json", "--lab", "lab", "--runs", "0"]))
+                .unwrap();
+        assert_eq!(code, ExitCode::from(2));
+
+        // Without `--task` but with the options accepted: a failure naming `--task`.
+        let error = loop_command(&args(&["--spec", "s.json", "--lab", "lab"]))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("--task"), "{error}");
     }
 }

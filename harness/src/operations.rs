@@ -291,8 +291,12 @@ pub fn propose(
         Error::Schema(message) => ProposeError::Refused(message),
         other => ProposeError::Other(other),
     })?;
+    // The file is read again for every run (harness-design.md 8.3): when it has
+    // disappeared by then, that run fails with a message that names the path.
     let task = match task {
-        Some(path) => Some(std::fs::read(path)?),
+        Some(path) => Some(std::fs::read(path).map_err(|error| {
+            Error::Runner(format!("cannot read task file {}: {error}", path.display()))
+        })?),
         None => None,
     };
     let lab = Lab::new(lab_root);
@@ -1045,6 +1049,10 @@ mod tests {
         "if \"%PROPOSER_MODE%\" == \"repair\" del broken\r\n",
         "if \"%PROPOSER_MODE%\" == \"improve\" copy /Y improved.json result.json >nul\r\n",
         "if \"%PROPOSER_MODE%\" == \"regress\" copy /Y regress.json result.json >nul\r\n",
+        // A run that records its candidate and takes the task file away with it: the loop's
+        // next run must read the file again and fail, naming the path.
+        "if \"%PROPOSER_MODE%\" == \"delete-task\" del \"%TASK_PATH%\"\r\n",
+        "if \"%PROPOSER_MODE%\" == \"delete-task\" copy /Y improved.json result.json >nul\r\n",
         // A first edit that breaks the gate at the improved value, a second that repairs it.
         "if \"%PROPOSER_MODE%\" == \"broken-then-fixed\" (\r\n",
         "  copy /Y improved.json result.json >nul\r\n",
@@ -2082,6 +2090,45 @@ mod tests {
         let error = loop_propose(&spec_path, &lab, &task, None, 0).unwrap_err().to_string();
         assert!(error.contains("uncommitted changes"), "{error}");
         assert!(Lab::new(&lab).state().unwrap().candidates.is_empty());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The task file is read again for every run: when it has disappeared by the next run,
+    /// that run fails with a message that names the path from the command line.
+    #[test]
+    fn loop_fails_when_the_task_file_disappears_between_runs() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        let task = root.join("task.md");
+        let mut spec = spec_json(&base, 10);
+        spec["proposer"] = serde_json::json!({
+            "command": ["cmd", "/D", "/Q", "/C", "stub.cmd"],
+            "timeoutSec": 30,
+            "env": {
+                "PROPOSER_MODE": "delete-task",
+                "PROPOSER_PROMPT_COPY": spec_path
+                    .with_file_name("prompt-copy.txt")
+                    .display()
+                    .to_string(),
+                "TASK_PATH": task.display().to_string(),
+            }
+        });
+        write_spec_json(&spec_path, spec);
+        init(&spec_path, &lab, &subject).unwrap();
+        fs::write(&task, "Make it fast.\n").unwrap();
+
+        // The first run keeps its candidate and takes the task file away with it; the second
+        // run reads the file again and fails, and the message names the path.
+        let error = loop_propose(&spec_path, &lab, &task, Some(2), 0)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(task.display().to_string().as_str()), "{error}");
+        // The failure is recorded nowhere: the first candidate stays the only one.
+        assert_eq!(Lab::new(&lab).state().unwrap().candidates.len(), 1);
 
         fs::remove_dir_all(root).unwrap();
     }
