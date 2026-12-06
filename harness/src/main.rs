@@ -1,0 +1,249 @@
+//! Harness CLI. Execution results are JSON on stdout; exit codes describe execution only.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use harness::measure::{self, Outcome};
+use harness::operations;
+use harness::spec::Spec;
+use harness_core::blob::BlobStore;
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("harness: {error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run() -> harness_core::Result<ExitCode> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("init") => init(&args[1..]),
+        Some("baseline") => baseline(&args[1..]),
+        Some("evaluate") => evaluate(&args[1..]),
+        Some("promote") => promote(&args[1..]),
+        Some("status") => status(&args[1..]),
+        Some("measure") => measure_command(&args[1..]),
+        Some("sandbox") => sandbox_command(&args[1..]),
+        Some(other) => {
+            eprintln!("harness: unknown command {other}");
+            Ok(ExitCode::from(2))
+        }
+        None => {
+            eprintln!(
+                "usage: harness <init|baseline|evaluate|promote|status|measure|sandbox> [options]"
+            );
+            Ok(ExitCode::from(2))
+        }
+    }
+}
+
+fn init(args: &[String]) -> harness_core::Result<ExitCode> {
+    let spec = flag(args, "--spec")?;
+    let lab = flag(args, "--lab")?;
+    let subject = flag(args, "--subject")?;
+    let opened = operations::init(
+        &PathBuf::from(spec),
+        &PathBuf::from(lab),
+        &PathBuf::from(subject),
+    )?;
+    print_json(&serde_json::json!({
+        "generation": opened.generation,
+        "base": opened.base,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn baseline(args: &[String]) -> harness_core::Result<ExitCode> {
+    let spec = flag(args, "--spec")?;
+    let lab = flag(args, "--lab")?;
+    let epoch = operations::baseline(&PathBuf::from(spec), &PathBuf::from(lab))?;
+    print_json(&serde_json::json!({ "epoch": epoch }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn evaluate(args: &[String]) -> harness_core::Result<ExitCode> {
+    let spec = flag(args, "--spec")?;
+    let lab = flag(args, "--lab")?;
+    let commit = optional_flag(args, "--commit");
+    let evaluation = operations::evaluate(
+        &PathBuf::from(spec),
+        &PathBuf::from(lab),
+        commit.as_deref(),
+    )?;
+    print_json(&serde_json::json!({
+        "candidate": evaluation.candidate,
+        "verdict": evaluation.verdict,
+        "reason": evaluation.reason,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn promote(args: &[String]) -> harness_core::Result<ExitCode> {
+    let spec = flag(args, "--spec")?;
+    let lab = flag(args, "--lab")?;
+    let subject = flag(args, "--subject")?;
+    let commit = operations::promote(
+        &PathBuf::from(spec),
+        &PathBuf::from(lab),
+        &PathBuf::from(subject),
+        has(args, "--approve"),
+    )?;
+    print_json(&serde_json::json!({ "subjectCommit": commit }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn status(args: &[String]) -> harness_core::Result<ExitCode> {
+    let lab = flag(args, "--lab")?;
+    let state = harness::lab::Lab::new(PathBuf::from(lab)).state()?;
+    print_json(&state)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn measure_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let spec_path = flag(args, "--spec")?;
+    let work = flag(args, "--work")?;
+    let lab = flag(args, "--lab")?;
+
+    let (spec, spec_hash) = Spec::load(&PathBuf::from(&spec_path))?;
+    let blobs = BlobStore::new(PathBuf::from(&lab).join("blobs"));
+
+    let envelope = match measure::measure(&spec, &PathBuf::from(&work), &blobs)? {
+        Outcome::Measured(measurement) => serde_json::json!({
+            "outcome": "measured",
+            "specHash": spec_hash,
+            "metrics": measurement.result.metrics,
+            "gate": measurement.result.gate,
+            "timing": measurement.result.timing,
+            "evidence": {
+                "oracleStdout": measurement.evidence.oracle_stdout,
+                "oracleStderr": measurement.evidence.oracle_stderr,
+                "gateStdout": measurement.evidence.gate_stdout,
+                "gateStderr": measurement.evidence.gate_stderr,
+                "durationMs": measurement.evidence.duration_ms
+            }
+        }),
+        Outcome::Crash { reason, evidence } => serde_json::json!({
+            "outcome": "crash",
+            "specHash": spec_hash,
+            "reason": reason,
+            "evidence": {
+                "oracleStdout": evidence.oracle_stdout,
+                "oracleStderr": evidence.oracle_stderr,
+                "gateStdout": evidence.gate_stdout,
+                "gateStderr": evidence.gate_stderr,
+                "durationMs": evidence.duration_ms
+            }
+        }),
+        Outcome::Invalid { reason, evidence } => serde_json::json!({
+            "outcome": "invalid",
+            "specHash": spec_hash,
+            "reason": reason,
+            "evidence": {
+                "oracleStdout": evidence.oracle_stdout,
+                "oracleStderr": evidence.oracle_stderr,
+                "gateStdout": evidence.gate_stdout,
+                "gateStderr": evidence.gate_stderr,
+                "durationMs": evidence.duration_ms
+            }
+        }),
+    };
+
+    print_json(&envelope)?;
+    Ok(match envelope["outcome"].as_str() {
+        Some("measured") => ExitCode::SUCCESS,
+        Some("crash") => ExitCode::from(3),
+        _ => ExitCode::from(4),
+    })
+}
+
+fn sandbox_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    match args.first().map(String::as_str) {
+        Some("setup") => harness::sandbox::setup_cli(&args[1..])?,
+        Some("teardown") => harness::sandbox::teardown_cli(&args[1..])?,
+        Some("status") => print_json(&harness::sandbox::status_json()?)?,
+        Some("exec") => {
+            let mut rest = args[1..].to_vec();
+            let mut argv: Vec<String> = Vec::new();
+            if let Some(position) = rest.iter().position(|arg| arg == "--") {
+                argv = rest.split_off(position + 1);
+                rest.truncate(position);
+            }
+            let mut work = None;
+            let mut timeout_sec = 30u64;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--work" => {
+                        work = Some(PathBuf::from(flag_option(&rest, &mut index)?));
+                    }
+                    "--timeout" => {
+                        timeout_sec = flag_option(&rest, &mut index)?.parse().map_err(|_| {
+                            harness_core::Error::Runner("--timeout needs a number of seconds".into())
+                        })?;
+                    }
+                    other => {
+                        return Err(harness_core::Error::Runner(format!(
+                            "unknown sandbox exec option {other}"
+                        )));
+                    }
+                }
+            }
+            let work = work.ok_or_else(|| {
+                harness_core::Error::Runner("sandbox exec needs --work <dir>".into())
+            })?;
+            if argv.is_empty() {
+                return Err(harness_core::Error::Runner(
+                    "sandbox exec needs `-- <argv>`".into(),
+                ));
+            }
+            let run = harness::sandbox::exec(&work, &argv, timeout_sec)?;
+            print_json(&serde_json::json!({
+                "exitCode": run.exit_code,
+                "timedOut": run.timed_out,
+                "durationMs": run.duration_ms,
+                "stdout": String::from_utf8_lossy(&run.stdout),
+                "stderr": String::from_utf8_lossy(&run.stderr),
+            }))?;
+        }
+        _ => {
+            eprintln!("usage: harness sandbox <setup|teardown|status|exec>");
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn flag_option(args: &[String], index: &mut usize) -> harness_core::Result<String> {
+    let name = &args[*index];
+    *index += 1;
+    let value = args
+        .get(*index)
+        .cloned()
+        .ok_or_else(|| harness_core::Error::Runner(format!("missing value for {name}")));
+    *index += 1;
+    value
+}
+
+fn print_json(value: &impl serde::Serialize) -> harness_core::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+fn flag(args: &[String], name: &str) -> harness_core::Result<String> {
+    optional_flag(args, name).ok_or_else(|| harness_core::Error::Runner(format!("missing {name}")))
+}
+
+fn optional_flag(args: &[String], name: &str) -> Option<String> {
+    args.iter()
+        .position(|arg| arg == name)
+        .and_then(|index| args.get(index + 1))
+        .cloned()
+}
+
+fn has(args: &[String], name: &str) -> bool {
+    args.iter().any(|arg| arg == name)
+}
