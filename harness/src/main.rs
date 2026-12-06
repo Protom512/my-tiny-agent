@@ -24,6 +24,7 @@ fn run() -> harness_core::Result<ExitCode> {
         Some("init") => init(&args[1..]),
         Some("baseline") => baseline(&args[1..]),
         Some("evaluate") => evaluate(&args[1..]),
+        Some("revise") => revise(&args[1..]),
         Some("promote") => promote(&args[1..]),
         Some("status") => status(&args[1..]),
         Some("measure") => measure_command(&args[1..]),
@@ -34,7 +35,7 @@ fn run() -> harness_core::Result<ExitCode> {
         }
         None => {
             eprintln!(
-                "usage: harness <init|baseline|evaluate|promote|status|measure|sandbox> [options]"
+                "usage: harness <init|baseline|evaluate|revise|promote|status|measure|sandbox> [options]"
             );
             Ok(ExitCode::from(2))
         }
@@ -73,6 +74,25 @@ fn evaluate(args: &[String]) -> harness_core::Result<ExitCode> {
         &PathBuf::from(spec),
         &PathBuf::from(lab),
         commit.as_deref(),
+    )?;
+    print_json(&serde_json::json!({
+        "candidate": evaluation.candidate,
+        "verdict": evaluation.verdict,
+        "reason": evaluation.reason,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn revise(args: &[String]) -> harness_core::Result<ExitCode> {
+    let spec = flag(args, "--spec")?;
+    let lab = flag(args, "--lab")?;
+    let commit = optional_flag(args, "--commit");
+    let revises = optional_flag(args, "--revises");
+    let evaluation = operations::revise(
+        &PathBuf::from(spec),
+        &PathBuf::from(lab),
+        commit.as_deref(),
+        revises.as_deref(),
     )?;
     print_json(&serde_json::json!({
         "candidate": evaluation.candidate,

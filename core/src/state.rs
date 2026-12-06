@@ -30,6 +30,9 @@ pub struct Generation {
     pub budget: Budget,
     pub scope: Scope,
     pub close_reason: Option<CloseReason>,
+    /// RFC3339 time of the `generationOpened` event. Derived from the log, never written to it.
+    #[serde(default)]
+    pub opened_at: String,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -76,6 +79,28 @@ impl Default for Budget {
     }
 }
 
+impl State {
+    /// How many revisions separate `id` from the candidate it descends from.
+    /// An original candidate has depth 0; its first revision has depth 1.
+    pub fn revision_depth(&self, id: &str) -> usize {
+        let mut depth = 0;
+        let mut current = self.candidates.get(id).and_then(|c| c.revises.clone());
+        while let Some(revises) = current {
+            depth += 1;
+            current = self.candidates.get(&revises).and_then(|c| c.revises.clone());
+        }
+        depth
+    }
+
+    /// Candidates of one generation in proposal order.
+    pub fn candidates_of(&self, generation: &str) -> Vec<&Candidate> {
+        let mut candidates: Vec<&Candidate> =
+            self.candidates.values().filter(|c| c.generation == generation).collect();
+        candidates.sort_by_key(|c| c.seq);
+        candidates
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Scope {
@@ -116,6 +141,9 @@ pub struct Candidate {
     pub metrics: Vec<Metric>,
     pub gate: Option<GateResult>,
     pub baseline_epoch: Option<u32>,
+    /// Proposal order within the generation, starting at 1. Derived from the log.
+    #[serde(default)]
+    pub seq: u32,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -123,6 +151,8 @@ pub struct Candidate {
 pub enum CandidateStatus {
     Proposed,
     Measured,
+    /// Gate failure that still has revisions left (harness-design.md 4, revise(n)).
+    Revise,
     Keep,
     RejectMetric,
     RejectGate,
@@ -135,6 +165,7 @@ pub enum CandidateStatus {
 pub enum Verdict {
     Keep,
     RejectMetric,
+    Revise,
     RejectGate,
     Crash,
     Invalid,
@@ -144,6 +175,7 @@ impl From<Verdict> for CandidateStatus {
     fn from(verdict: Verdict) -> Self {
         match verdict {
             Verdict::Keep => CandidateStatus::Keep,
+            Verdict::Revise => CandidateStatus::Revise,
             Verdict::RejectMetric => CandidateStatus::RejectMetric,
             Verdict::RejectGate => CandidateStatus::RejectGate,
             Verdict::Crash => CandidateStatus::Crash,

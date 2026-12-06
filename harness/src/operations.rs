@@ -9,7 +9,9 @@ use harness_core::event::{
 use harness_core::hash;
 use harness_core::judge::{self, BaselineStats, Judgment};
 use harness_core::result::{GateStatus, Metric};
-use harness_core::state::{CloseReason, Generation, State, TransformClass, Verdict};
+use harness_core::state::{
+    CandidateStatus, CloseReason, Generation, State, TransformClass, Verdict,
+};
 use harness_core::{Error, Result};
 use uuid::Uuid;
 
@@ -114,6 +116,7 @@ fn measure_baseline(spec: &Spec, lab: &Lab, state: &mut State, epoch: u32) -> Re
     }
 }
 
+#[derive(Debug)]
 pub struct Evaluation {
     pub candidate: String,
     pub verdict: Verdict,
@@ -130,7 +133,97 @@ pub fn evaluate(
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
-    let (epoch, baseline) = baseline_stats(&generation, &spec)?;
+    let link = Link {
+        parent: state.frontier.clone(),
+        revises: None,
+        base: generation.base_commit.clone(),
+    };
+    run_candidate(&spec, &lab, &mut state, &generation, commit, link)
+}
+
+/// harness-design.md 8.3 "revision を提案": a new candidate whose parent and `revises` are the
+/// candidate waiting in `revise`. Without `revises`, exactly one candidate must await a revision
+/// (in `revise` and not revised yet).
+pub fn revise(
+    spec_path: &Path,
+    lab_root: &Path,
+    commit: Option<&str>,
+    revises: Option<&str>,
+) -> Result<Evaluation> {
+    let (spec, _) = Spec::load(spec_path)?;
+    let lab = Lab::new(lab_root);
+    let mut state = lab.state()?;
+    let generation = open_generation(&state)?.clone();
+    let target = match revises {
+        Some(id) => id.to_string(),
+        None => {
+            let pending: Vec<&str> = state
+                .candidates_of(&generation.id)
+                .into_iter()
+                .filter(|candidate| {
+                    candidate.status == CandidateStatus::Revise
+                        && !state
+                            .candidates
+                            .values()
+                            .any(|other| other.revises.as_deref() == Some(candidate.id.as_str()))
+                })
+                .map(|candidate| candidate.id.as_str())
+                .collect();
+            match pending.as_slice() {
+                [only] => only.to_string(),
+                [] => {
+                    return Err(Error::Runner("no candidate awaits a revision".into()));
+                }
+                many => {
+                    return Err(Error::Runner(format!(
+                        "{} candidates await a revision; name one with --revises",
+                        many.len()
+                    )));
+                }
+            }
+        }
+    };
+    let target = state
+        .candidates
+        .get(&target)
+        .ok_or_else(|| Error::State(format!("unknown candidate {target}")))?;
+    if target.generation != generation.id {
+        return Err(Error::State(format!(
+            "candidate {} belongs to another generation",
+            target.id
+        )));
+    }
+    if target.status != CandidateStatus::Revise {
+        return Err(Error::Runner(format!(
+            "candidate {} is not awaiting a revision (status {:?})",
+            target.id, target.status
+        )));
+    }
+    let link = Link {
+        parent: Some(target.id.clone()),
+        revises: Some(target.id.clone()),
+        base: target.commit.clone(),
+    };
+    run_candidate(&spec, &lab, &mut state, &generation, commit, link)
+}
+
+/// Where a candidate hangs in the DAG (harness-design.md 4) and the commit it must descend from:
+/// the generation's base, or the revised candidate's commit.
+struct Link {
+    parent: Option<String>,
+    revises: Option<String>,
+    base: String,
+}
+
+fn run_candidate(
+    spec: &Spec,
+    lab: &Lab,
+    state: &mut State,
+    generation: &Generation,
+    commit: Option<&str>,
+    link: Link,
+) -> Result<Evaluation> {
+    let (epoch, baseline) = baseline_stats(generation, spec)?;
     if !baseline.is_valid(Judgment {
         reps: spec.objective.reps,
         min_effect: spec.objective.min_effect,
@@ -141,35 +234,35 @@ pub fn evaluate(
         ));
     }
 
-    require_clean_work(&lab)?;
+    require_clean_work(lab)?;
     if let Some(commit) = commit {
         verify_commit(&lab.work(), commit)?;
-        if !git::is_ancestor(&lab.work(), &generation.base_commit, commit)? {
-            return Err(Error::Runner(format!(
-                "candidate {commit} is not a descendant of base {}",
-                generation.base_commit
-            )));
-        }
         git::run(&lab.work(), &["checkout", "--quiet", "--detach", commit])?;
     }
     let commit = git::head(&lab.work())?;
+    // harness-design.md 8.3: a candidate is made from its parent.
+    if !git::is_ancestor(&lab.work(), &link.base, &commit)? {
+        return Err(Error::Runner(format!(
+            "candidate {commit} is not a descendant of {}",
+            link.base
+        )));
+    }
 
     let candidate = format!("cand-{}", Uuid::new_v4().simple());
-    let parent = state.frontier.clone();
     lab.append(
-        &mut state,
+        state,
         Event::with_generation(
             Some(generation.id.clone()),
             EventBody::CandidateProposed(CandidateProposed {
                 id: candidate.clone(),
                 commit: commit.clone(),
-                parent,
-                revises: None,
+                parent: link.parent,
+                revises: link.revises,
             }),
         )?,
     )?;
 
-    let outcome = measure::measure(&spec, &lab.work(), &lab.blobs())?;
+    let outcome = measure::measure(spec, &lab.work(), &lab.blobs())?;
     let (verdict, reason) = match outcome {
         Outcome::Measured(measured) => {
             let value = objective_value(&measured.result.metrics, &spec.objective.metric)?;
@@ -184,8 +277,18 @@ pub fn evaluate(
                     max_relative_spread: spec.objective.max_relative_spread,
                 },
             );
+            // harness-design.md 4: a gate failure is revised until the cap, then it is final.
+            let verdict = match verdict {
+                Verdict::RejectGate
+                    if state.revision_depth(&candidate)
+                        < generation.budget.revision_cap as usize =>
+                {
+                    Verdict::Revise
+                }
+                other => other,
+            };
             lab.append(
-                &mut state,
+                state,
                 Event::with_generation(
                     Some(generation.id.clone()),
                     EventBody::CandidateMeasured(CandidateMeasured {
@@ -202,7 +305,7 @@ pub fn evaluate(
         Outcome::Invalid { reason, .. } => (Verdict::Invalid, Some(reason)),
     };
     lab.append(
-        &mut state,
+        state,
         Event::with_generation(
             Some(generation.id.clone()),
             EventBody::CandidateVerdict(CandidateVerdict {
@@ -482,9 +585,16 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// An improved metric with a failing gate is reject(gate): exit 0 plus `gate.status = fail`.
+    fn improved(ms: f64) -> String {
+        format!(
+            r#"{{"schemaVersion":1,"metrics":[{{"name":"ms","value":{ms},"direction":"lower"}}]}}"#
+        )
+    }
+
+    /// An improved metric with a failing gate is `revise` (harness-design.md 4): the original plus
+    /// `revisionCap` revisions are tried, then the failure is final as reject(gate).
     #[test]
-    fn gate_failure_is_reject_gate() {
+    fn gate_failure_is_revised_until_the_cap() {
         let root = temp_dir();
         let subject = root.join("subject");
         let lab = root.join("lab");
@@ -494,18 +604,72 @@ mod tests {
         init(&spec_path, &lab, &subject).unwrap();
 
         let work = Lab::new(&lab).work();
-        fs::write(
-            work.join("result.json"),
-            r#"{"schemaVersion":1,"metrics":[{"name":"ms","value":50.0,"direction":"lower"}]}"#,
-        )
-        .unwrap();
+        fs::write(work.join("result.json"), improved(50.0)).unwrap();
         fs::write(work.join("broken"), "").unwrap();
-        let candidate = git::commit_all(&work, "halve ms but break the gate").unwrap().unwrap();
+        git::commit_all(&work, "halve ms but break the gate").unwrap().unwrap();
+        let original = evaluate(&spec_path, &lab, None).unwrap();
+        assert_eq!(original.verdict, Verdict::Revise);
 
-        let evaluation = evaluate(&spec_path, &lab, Some(&candidate)).unwrap();
-        assert_eq!(evaluation.verdict, Verdict::RejectGate);
+        // A revision is built on the candidate it revises, not on the base.
+        let tip = git::head(&work).unwrap();
+        git::run(&work, &["checkout", "--quiet", "--detach", "HEAD~1"]).unwrap();
+        fs::write(work.join("result.json"), improved(50.0)).unwrap();
+        let stray = git::commit_all(&work, "made from the base").unwrap().unwrap();
+        let error = revise(&spec_path, &lab, Some(&stray), None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is not a descendant of"), "{error}");
+        git::run(&work, &["checkout", "--quiet", "--detach", &tip]).unwrap();
+
+        let mut previous = original.candidate.clone();
+        for (attempt, expected) in [(1, Verdict::Revise), (2, Verdict::RejectGate)] {
+            fs::write(work.join("result.json"), improved(50.0 - attempt as f64)).unwrap();
+            let commit = git::commit_all(&work, "still broken").unwrap().unwrap();
+            let evaluation = revise(&spec_path, &lab, Some(&commit), None).unwrap();
+            assert_eq!(evaluation.verdict, expected);
+            let state = Lab::new(&lab).state().unwrap();
+            let candidate = &state.candidates[&evaluation.candidate];
+            assert_eq!(state.revision_depth(&candidate.id), attempt);
+            assert_eq!(
+                (candidate.parent.clone(), candidate.revises.clone()),
+                (Some(previous.clone()), Some(previous.clone()))
+            );
+            previous = evaluation.candidate;
+        }
+        // The capped failure is final: nothing awaits a revision any more.
+        let error = revise(&spec_path, &lab, None, None).unwrap_err().to_string();
+        assert!(error.contains("no candidate awaits a revision"), "{error}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A revision that repairs the gate is kept and becomes the frontier (harness-design.md 4).
+    #[test]
+    fn revision_that_repairs_the_gate_is_kept() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        let work = Lab::new(&lab).work();
+        fs::write(work.join("result.json"), improved(50.0)).unwrap();
+        fs::write(work.join("broken"), "").unwrap();
+        git::commit_all(&work, "halve ms but break the gate").unwrap().unwrap();
+        let original = evaluate(&spec_path, &lab, None).unwrap();
+        assert_eq!(original.verdict, Verdict::Revise);
+
+        fs::remove_file(work.join("broken")).unwrap();
+        let commit = git::commit_all(&work, "repair the gate").unwrap().unwrap();
+        let revision = revise(&spec_path, &lab, Some(&commit), None).unwrap();
+        assert_eq!(revision.verdict, Verdict::Keep);
         let state = Lab::new(&lab).state().unwrap();
-        assert_eq!(state.candidates[&evaluation.candidate].status, Verdict::RejectGate.into());
+        assert_eq!(state.frontier.as_deref(), Some(revision.candidate.as_str()));
+        let candidate = &state.candidates[&revision.candidate];
+        assert_eq!(candidate.revises.as_deref(), Some(original.candidate.as_str()));
+        assert_eq!(candidate.parent.as_deref(), Some(original.candidate.as_str()));
 
         fs::remove_dir_all(root).unwrap();
     }
