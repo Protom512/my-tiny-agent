@@ -106,7 +106,7 @@ impl Job {
 
     /// Adopt a process created outside `Command::spawn` (e.g. by the sandbox's
     /// `CreateProcessWithLogonW` path): assign it to this job, then resume it.
-    pub fn adopt(&self, process: HANDLE) -> std::io::Result<()> {
+    pub(crate) fn adopt(&self, process: HANDLE) -> std::io::Result<()> {
         if unsafe { AssignProcessToJobObject(self.handle(), process) } == 0 {
             let error = std::io::Error::last_os_error();
             let _ = unsafe { TerminateJobObject(self.handle(), 1) };
