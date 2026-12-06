@@ -1,6 +1,6 @@
 //! Lab operations: open a generation, measure a baseline, evaluate a candidate, promote a keeper.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use harness_core::event::{
     BaselineMeasured, CandidateMeasured, CandidateProposed, CandidateVerdict, Event, EventBody,
@@ -18,7 +18,9 @@ use uuid::Uuid;
 use crate::git;
 use crate::lab::Lab;
 use crate::measure::{self, BaselineOutcome, Outcome};
+use crate::rules;
 use crate::spec::{Network, Spec};
+use time::OffsetDateTime;
 
 pub struct Opened {
     pub generation: String,
@@ -26,21 +28,35 @@ pub struct Opened {
 }
 
 /// Clone the subject at the spec's base commit, open a generation, and measure epoch zero.
+/// A lab whose generations are all closed opens its next generation here (harness-design.md 8.3 再開).
 pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened> {
     let (spec, spec_hash) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
-    if lab.events().exists() {
-        return Err(Error::State(format!(
-            "lab already initialized: {}",
-            lab.events().display()
-        )));
-    }
     verify_commit(subject, &spec.generation.base_commit)?;
     std::fs::create_dir_all(lab.root())?;
+    let mut state = lab.state()?;
+    if let Some(open) = state.current_generation.clone() {
+        return Err(Error::State(format!(
+            "generation {open} is still open; promote or close it before opening a new one"
+        )));
+    }
+    // Code left behind by a generation closed before archiving existed belongs to the latest one.
+    if lab.work().exists() {
+        let latest = state
+            .generations
+            .values()
+            .max_by_key(|generation| generation.opened_at.clone())
+            .ok_or_else(|| {
+                Error::Runner(format!(
+                    "{} belongs to no generation; remove it first",
+                    lab.work().display()
+                ))
+            })?;
+        archive(&lab, &latest.id)?;
+    }
     std::fs::copy(spec_path, lab.spec())?;
     git::clone_at(subject, &lab.work(), &spec.generation.base_commit)?;
 
-    let mut state = State::default();
     let generation = format!("gen-{}", Uuid::new_v4().simple());
     lab.append(
         &mut state,
@@ -121,6 +137,8 @@ pub struct Evaluation {
     pub candidate: String,
     pub verdict: Verdict,
     pub reason: Option<String>,
+    /// Set when a stop rule closed the generation with this verdict (harness-design.md 7).
+    pub closed: Option<CloseReason>,
 }
 
 /// Measure the given commit, or the current work HEAD when omitted, and record the verdict.
@@ -223,6 +241,11 @@ fn run_candidate(
     commit: Option<&str>,
     link: Link,
 ) -> Result<Evaluation> {
+    if let Some(reason) = close_if_stopped(lab, state)? {
+        return Err(Error::Runner(format!(
+            "generation closed ({reason:?}); open a new one"
+        )));
+    }
     let (epoch, baseline) = baseline_stats(generation, spec)?;
     if !baseline.is_valid(Judgment {
         reps: spec.objective.reps,
@@ -314,10 +337,12 @@ fn run_candidate(
             }),
         )?,
     )?;
+    let closed = close_if_stopped(lab, state)?;
     Ok(Evaluation {
         candidate,
         verdict,
         reason,
+        closed,
     })
 }
 
@@ -413,14 +438,67 @@ pub fn promote(
     git::fetch_from(subject, &lab.work(), &candidate.commit)?;
     git::run(subject, &["merge", "--quiet", "--ff-only", "FETCH_HEAD"])?;
     let promoted = git::head(subject)?;
+    // harness-design.md 9.3: a successful promotion closes the generation.
+    close(&lab, &mut state, &generation.id, CloseReason::Promoted)?;
+    Ok(promoted)
+}
+
+/// A human ends the open generation (harness-design.md 3, 人間の判断).
+pub struct Closed {
+    pub generation: String,
+    pub reason: CloseReason,
+    pub archive: PathBuf,
+}
+
+pub fn close_generation(lab_root: &Path) -> Result<Closed> {
+    let lab = Lab::new(lab_root);
+    let mut state = lab.state()?;
+    let generation = open_generation(&state)?.id.clone();
+    let archive = close(&lab, &mut state, &generation, CloseReason::Human)?;
+    Ok(Closed { generation, reason: CloseReason::Human, archive })
+}
+
+/// Apply the stop rules (harness-design.md 7, 8.3 "close"). Some(reason) once the generation closed.
+fn close_if_stopped(lab: &Lab, state: &mut State) -> Result<Option<CloseReason>> {
+    let generation = open_generation(state)?.id.clone();
+    match rules::stop_reason(state, &generation, OffsetDateTime::now_utc()) {
+        Some(reason) => {
+            close(lab, state, &generation, reason)?;
+            Ok(Some(reason))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Record the reason, then keep the generation's code and spec under lab/archive/<gen>/ (9.3).
+fn close(lab: &Lab, state: &mut State, generation: &str, reason: CloseReason) -> Result<PathBuf> {
     lab.append(
-        &mut state,
+        state,
         Event::with_generation(
-            Some(generation.id.clone()),
-            EventBody::GenerationClosed(GenerationClosed { reason: CloseReason::Promoted }),
+            Some(generation.to_string()),
+            EventBody::GenerationClosed(GenerationClosed { reason }),
         )?,
     )?;
-    Ok(promoted)
+    archive(lab, generation)
+}
+
+fn archive(lab: &Lab, generation: &str) -> Result<PathBuf> {
+    let archive = lab.archive(generation);
+    std::fs::create_dir_all(&archive)?;
+    if lab.work().exists() {
+        let code = archive.join("code");
+        if code.exists() {
+            return Err(Error::Runner(format!(
+                "{} already holds the archived code; remove the work tree first",
+                code.display()
+            )));
+        }
+        std::fs::rename(lab.work(), &code)?;
+    }
+    if lab.spec().exists() {
+        std::fs::copy(lab.spec(), archive.join("spec.json"))?;
+    }
+    Ok(archive)
 }
 
 fn baseline_stats(generation: &Generation, spec: &Spec) -> Result<(u32, BaselineStats)> {
@@ -518,13 +596,17 @@ mod tests {
     }
 
     fn write_spec(path: &Path, base: &str) {
+        write_spec_with_iterations(path, base, 10);
+    }
+
+    fn write_spec_with_iterations(path: &Path, base: &str, max_iterations: u32) {
         let spec = serde_json::json!({
             "schemaVersion": 1,
             "generation": {
                 "class": "tune",
                 "baseCommit": base,
                 "budget": {
-                    "maxIterations": 10,
+                    "maxIterations": max_iterations,
                     "maxSeconds": 60,
                     "maxTokens": 1000,
                     "revisionCap": 2
@@ -575,12 +657,73 @@ mod tests {
 
         let evaluation = evaluate(&spec_path, &lab, Some(&candidate)).unwrap();
         assert_eq!(evaluation.verdict, Verdict::Keep);
+        assert_eq!(evaluation.closed, None);
 
         let promoted = promote(&spec_path, &lab, &subject, false).unwrap();
         assert_eq!(promoted, candidate);
         assert_eq!(git::head(&subject).unwrap(), candidate);
         let state = Lab::new(&lab).state().unwrap();
         assert!(state.current_generation.is_none());
+        // harness-design.md 9.3: the closed generation keeps its code in the archive, and the lab
+        // opens the next generation on the promoted subject. Code left in place by an older
+        // binary is archived on the way.
+        let archived = Lab::new(&lab).archive(&opened.generation).join("code");
+        assert!(archived.join(".git").exists());
+        assert!(!Lab::new(&lab).work().exists());
+
+        fs::write(subject.join("result.json"), improved(40.0)).unwrap();
+        let advanced = git::commit_all(&subject, "advance outside the loop").unwrap().unwrap();
+        write_spec(&spec_path, &advanced);
+        fs::rename(&archived, Lab::new(&lab).work()).unwrap();
+        let reopened = init(&spec_path, &lab, &subject).unwrap();
+        assert_ne!(reopened.generation, opened.generation);
+        let state = Lab::new(&lab).state().unwrap();
+        assert_eq!(state.generations.len(), 2);
+        assert_eq!(state.current_generation.as_deref(), Some(reopened.generation.as_str()));
+        assert_eq!(state.frontier, None);
+        assert_eq!(git::head(&Lab::new(&lab).work()).unwrap(), advanced);
+        assert!(archived.join(".git").exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The iteration budget closes the generation as soon as the last allowed candidate has a
+    /// verdict; the code is archived and nothing more is measured (harness-design.md 7, 8.3).
+    #[test]
+    fn stop_rules_and_human_close_archive_the_generation() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec_with_iterations(&spec_path, &base, 2);
+        let opened = init(&spec_path, &lab, &subject).unwrap();
+
+        // The base itself, measured twice: no improvement either time.
+        let first = evaluate(&spec_path, &lab, None).unwrap();
+        assert_eq!((first.verdict, first.closed), (Verdict::RejectMetric, None));
+        let last = evaluate(&spec_path, &lab, None).unwrap();
+        assert_eq!(last.closed, Some(CloseReason::Budget));
+
+        let state = Lab::new(&lab).state().unwrap();
+        assert!(state.current_generation.is_none());
+        assert_eq!(
+            state.generations[&opened.generation].close_reason,
+            Some(CloseReason::Budget)
+        );
+        assert!(Lab::new(&lab).archive(&opened.generation).join("code").exists());
+        assert!(!Lab::new(&lab).work().exists());
+        let error = evaluate(&spec_path, &lab, None).unwrap_err().to_string();
+        assert!(error.contains("no generation is open"), "{error}");
+
+        // A human ends a generation too.
+        let reopened = init(&spec_path, &lab, &subject).unwrap();
+        let closed = close_generation(&lab).unwrap();
+        assert_eq!(
+            (closed.generation, closed.reason),
+            (reopened.generation, CloseReason::Human)
+        );
+        assert!(closed.archive.join("code").exists());
 
         fs::remove_dir_all(root).unwrap();
     }

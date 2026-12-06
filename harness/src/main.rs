@@ -26,6 +26,7 @@ fn run() -> harness_core::Result<ExitCode> {
         Some("evaluate") => evaluate(&args[1..]),
         Some("revise") => revise(&args[1..]),
         Some("promote") => promote(&args[1..]),
+        Some("close") => close(&args[1..]),
         Some("status") => status(&args[1..]),
         Some("measure") => measure_command(&args[1..]),
         Some("sandbox") => sandbox_command(&args[1..]),
@@ -35,7 +36,7 @@ fn run() -> harness_core::Result<ExitCode> {
         }
         None => {
             eprintln!(
-                "usage: harness <init|baseline|evaluate|revise|promote|status|measure|sandbox> [options]"
+                "usage: harness <init|baseline|evaluate|revise|promote|close|status|measure|sandbox> [options]"
             );
             Ok(ExitCode::from(2))
         }
@@ -79,6 +80,7 @@ fn evaluate(args: &[String]) -> harness_core::Result<ExitCode> {
         "candidate": evaluation.candidate,
         "verdict": evaluation.verdict,
         "reason": evaluation.reason,
+        "closed": evaluation.closed,
     }))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -98,6 +100,7 @@ fn revise(args: &[String]) -> harness_core::Result<ExitCode> {
         "candidate": evaluation.candidate,
         "verdict": evaluation.verdict,
         "reason": evaluation.reason,
+        "closed": evaluation.closed,
     }))?;
     Ok(ExitCode::SUCCESS)
 }
@@ -113,6 +116,17 @@ fn promote(args: &[String]) -> harness_core::Result<ExitCode> {
         has(args, "--approve"),
     )?;
     print_json(&serde_json::json!({ "subjectCommit": commit }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn close(args: &[String]) -> harness_core::Result<ExitCode> {
+    let lab = flag(args, "--lab")?;
+    let closed = operations::close_generation(&PathBuf::from(lab))?;
+    print_json(&serde_json::json!({
+        "generation": closed.generation,
+        "reason": closed.reason,
+        "archive": closed.archive,
+    }))?;
     Ok(ExitCode::SUCCESS)
 }
 
