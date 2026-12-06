@@ -91,11 +91,19 @@ fn propose(args: &[String]) -> harness_core::Result<ExitCode> {
     let spec = flag(args, "--spec")?;
     let lab = flag(args, "--lab")?;
     let task = optional_flag(args, "--task");
-    let proposal = operations::propose(
+    let proposal = match operations::propose(
         &PathBuf::from(spec),
         &PathBuf::from(lab),
         task.as_deref().map(PathBuf::from).as_deref(),
-    )?;
+    ) {
+        Ok(proposal) => proposal,
+        // A refusal of `propose` is the whole message after `harness: `; it carries no
+        // category, and the other failures print as they do for every command.
+        Err(error) => {
+            eprintln!("harness: {error}");
+            return Ok(ExitCode::from(1));
+        }
+    };
     print_json(&serde_json::json!({
         "candidate": proposal.candidate,
         "commit": proposal.commit,

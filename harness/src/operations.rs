@@ -214,13 +214,42 @@ pub struct Proposal {
     pub prompt: PathBuf,
 }
 
+/// Why `propose` stopped. Its refusals are reported as `harness: <message>`: the whole message,
+/// with no category between (the command's contract). Any other failure keeps the report of the
+/// error it wraps, as the other commands print it.
+#[derive(Debug, thiserror::Error)]
+pub enum ProposeError {
+    /// The spec's proposer block is missing or broken, or the worker failed, timed out, left
+    /// nothing or edited out of scope: nothing is recorded, the work tree is clean at the parent.
+    #[error("{0}")]
+    Refused(String),
+    /// A failure the other commands meet as well: preconditions, git, io, the measurement.
+    #[error(transparent)]
+    Other(#[from] Error),
+}
+
+impl From<std::io::Error> for ProposeError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Other(error.into())
+    }
+}
+
 /// harness-design.md 8.3 "candidate を提案" and 8.6: run the spec's proposer in the work tree
 /// and record its edits as a candidate, measured like `evaluate --commit <sha>`. A worker that
 /// fails, times out, leaves nothing or edits out of scope records nothing; the work tree is
 /// left clean at the parent.
-pub fn propose(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> Result<Proposal> {
+pub fn propose(
+    spec_path: &Path,
+    lab_root: &Path,
+    task: Option<&Path>,
+) -> std::result::Result<Proposal, ProposeError> {
     let (spec, _) = Spec::load(spec_path)?;
-    let proposer = spec.proposer()?;
+    // The block is validated first, before anything else. Its refusals are the spec's own:
+    // `Spec::proposer` fails only through `Error::Schema`, and they name no category.
+    let proposer = spec.proposer().map_err(|error| match error {
+        Error::Schema(message) => ProposeError::Refused(message),
+        other => ProposeError::Other(other),
+    })?;
     let task = match task {
         Some(path) => Some(std::fs::read(path)?),
         None => None,
@@ -265,11 +294,11 @@ pub fn propose(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> Result
         if let Err(error) = git::discard_changes(&work, &link.base) {
             eprintln!("harness: {error}");
         }
-        return Err(Error::Runner(message));
+        return Err(ProposeError::Refused(message));
     }
     let subject = crate::worker::commit_subject(&run.stdout, &candidate);
     let commit = git::commit_all_as(&work, &subject)?
-        .ok_or_else(|| Error::Runner("worker left no changes".into()))?;
+        .ok_or_else(|| ProposeError::Refused("worker left no changes".into()))?;
     // Step 8: exactly like `evaluate --commit <sha>`, under the id the worker was given.
     let evaluation = run_candidate(
         &spec,
@@ -1147,6 +1176,84 @@ mod tests {
                 "{mode}"
             );
         }
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `propose` answers the stub worker in `mode` with exactly `message`: `main` prints
+    /// `harness: {error}`, so nothing may stand between the prefix and the message. Nothing is
+    /// recorded and the work tree is clean at the base again (harness-design.md 8.6).
+    fn assert_refused(mode: &str, timeout_sec: u64, message: &str) {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, mode, timeout_sec);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert_eq!(error, message);
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert!(state.candidates.is_empty());
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        assert!(!lab.work().join("notes.txt").exists());
+        assert!(!lab.work().join("other").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn propose_refuses_a_failed_worker_with_the_message_alone() {
+        assert_refused("fail", 30, "worker exited with code 3");
+    }
+
+    #[test]
+    fn propose_refuses_a_hanging_worker_with_the_message_alone() {
+        assert_refused("sleep", 1, "worker timed out after 1s");
+    }
+
+    #[test]
+    fn propose_refuses_a_worker_without_changes_with_the_message_alone() {
+        assert_refused("none", 30, "worker left no changes");
+    }
+
+    #[test]
+    fn propose_refuses_out_of_scope_edits_with_the_message_alone() {
+        assert_refused("outside", 30, "worker edited out of scope: notes.txt, other/x.txt");
+    }
+
+    /// A spec without a proposer block, or with a broken one, refuses `propose` before anything
+    /// else with the message alone: no worker runs and nothing is recorded.
+    #[test]
+    fn propose_refuses_a_missing_or_broken_proposer_block_with_the_message_alone() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        for (proposer, message) in [
+            (None, "spec has no proposer block"),
+            (Some(serde_json::json!({ "command": [] })), "proposer.command is empty"),
+            (
+                Some(serde_json::json!({ "command": ["worker"], "timeoutSec": 0 })),
+                "proposer.timeoutSec must be positive",
+            ),
+        ] {
+            let mut spec = spec_json(&base, 10);
+            if let Some(proposer) = proposer {
+                spec["proposer"] = proposer;
+            }
+            write_spec_json(&spec_path, spec);
+            assert_eq!(propose(&spec_path, &lab, None).unwrap_err().to_string(), message);
+        }
+        let lab = Lab::new(&lab);
+        assert!(lab.state().unwrap().candidates.is_empty());
+        assert!(!lab.root().join("worker").exists());
 
         fs::remove_dir_all(root).unwrap();
     }
