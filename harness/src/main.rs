@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use harness::measure::{self, Outcome};
 use harness::operations;
 use harness::spec::Spec;
+use harness::report;
 use harness_core::blob::BlobStore;
 
 fn main() -> ExitCode {
@@ -132,8 +133,7 @@ fn close(args: &[String]) -> harness_core::Result<ExitCode> {
 
 fn status(args: &[String]) -> harness_core::Result<ExitCode> {
     let lab = flag(args, "--lab")?;
-    let state = harness::lab::Lab::new(PathBuf::from(lab)).state()?;
-    print_json(&state)?;
+    print_json(&report::report(&PathBuf::from(lab))?)?;
     Ok(ExitCode::SUCCESS)
 }
 

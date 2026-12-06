@@ -1,0 +1,238 @@
+//! The status summary (harness-design.md 8.3 "status"): budget left, frontier, and the candidates
+//! of the current generation in proposal order. Read-only over the state.
+
+use std::path::Path;
+
+use harness_core::state::{Candidate, Generation, GenerationStatus, TransformClass};
+use serde::Serialize;
+use time::OffsetDateTime;
+
+use crate::{lab::Lab, rules};
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    /// The open generation, or the latest closed one once the lab stopped.
+    pub generation: Option<GenerationReport>,
+    /// Why the generation must close, when a stop rule fired (harness-design.md 7).
+    pub stop_reason: Option<String>,
+    /// The raw state, for anything the summary leaves out.
+    pub state: harness_core::state::State,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GenerationReport {
+    pub id: String,
+    pub status: GenerationStatus,
+    pub class: TransformClass,
+    pub base_commit: String,
+    pub close_reason: Option<String>,
+    /// The candidate a new proposal should build on, with its commit.
+    pub frontier: Option<CandidateReport>,
+    pub budget: BudgetReport,
+    pub candidates: Vec<CandidateReport>,
+    /// Candidates in `revise`: a gate failure with revisions left (harness-design.md 4).
+    pub awaiting_revision: Vec<CandidateReport>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetReport {
+    pub iterations: UsedMax,
+    pub seconds: UsedMax,
+    pub revision_cap: u32,
+    /// Zero until a proposer reports token use (harness-design.md 10, I2).
+    pub tokens: UsedMax,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsedMax {
+    pub used: u64,
+    pub max: u64,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CandidateReport {
+    pub seq: u32,
+    pub id: String,
+    pub status: String,
+    pub commit: String,
+    pub revises: Option<String>,
+    pub metrics: Vec<harness_core::result::Metric>,
+    pub gate: Option<harness_core::result::GateResult>,
+}
+
+pub fn report(lab_root: &Path) -> harness_core::Result<Report> {
+    let state = Lab::new(lab_root).state()?;
+    Ok(report_of(&state, OffsetDateTime::now_utc()))
+}
+
+pub fn report_of(state: &harness_core::state::State, now: OffsetDateTime) -> Report {
+    let generation = state
+        .current_generation
+        .as_ref()
+        .and_then(|id| state.generations.get(id))
+        .or_else(|| {
+            state
+                .generations
+                .values()
+                .max_by_key(|generation| generation.opened_at.clone())
+        })
+        .cloned();
+    let stop_reason = generation
+        .as_ref()
+        .filter(|generation| generation.status == GenerationStatus::Open)
+        .and_then(|generation| rules::stop_reason(state, &generation.id, now))
+        .map(|reason| format!("{reason:?}"));
+    let generation = generation.map(|generation| generation_report(state, &generation, now));
+    Report {
+        generation,
+        stop_reason,
+        state: state.clone(),
+    }
+}
+
+fn generation_report(
+    state: &harness_core::state::State,
+    generation: &Generation,
+    now: OffsetDateTime,
+) -> GenerationReport {
+    let candidates: Vec<Candidate> = state
+        .candidates_of(&generation.id)
+        .into_iter()
+        .cloned()
+        .collect();
+    let frontier = state
+        .frontier
+        .as_ref()
+        .and_then(|id| candidates.iter().find(|candidate| &candidate.id == id))
+        .map(CandidateReport::from);
+    let awaiting_revision = candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.status == harness_core::state::CandidateStatus::Revise
+        })
+        .map(CandidateReport::from)
+        .collect();
+    let budget = &generation.budget;
+    let (iterations, seconds) = rules::budget_used(state, generation, now);
+    GenerationReport {
+        id: generation.id.clone(),
+        status: generation.status,
+        class: generation.class,
+        base_commit: generation.base_commit.clone(),
+        close_reason: generation.close_reason.map(|reason| format!("{reason:?}")),
+        frontier,
+        budget: BudgetReport {
+            iterations: UsedMax {
+                used: iterations as u64,
+                max: budget.max_iterations as u64,
+            },
+            seconds: UsedMax { used: seconds, max: budget.max_seconds },
+            revision_cap: budget.revision_cap,
+            tokens: UsedMax { used: 0, max: budget.max_tokens },
+        },
+        candidates: candidates.iter().map(CandidateReport::from).collect(),
+        awaiting_revision,
+    }
+}
+
+impl From<&Candidate> for CandidateReport {
+    fn from(candidate: &Candidate) -> Self {
+        Self {
+            seq: candidate.seq,
+            id: candidate.id.clone(),
+            status: format!("{:?}", candidate.status),
+            commit: candidate.commit.clone(),
+            revises: candidate.revises.clone(),
+            metrics: candidate.metrics.clone(),
+            gate: candidate.gate.clone(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_core::state::{Budget, CandidateStatus, CloseReason, Scope, State};
+
+    fn generation(status: GenerationStatus, max_iterations: u32) -> Generation {
+        Generation {
+            id: "g1".into(),
+            status,
+            class: TransformClass::Tune,
+            spec_hash: "s".into(),
+            oracle_hash: "o".into(),
+            gate_hash: "g".into(),
+            base_commit: "base".into(),
+            baseline_epochs: vec![],
+            budget: Budget { max_iterations, ..Budget::default() },
+            scope: Scope::default(),
+            close_reason: None,
+            opened_at: OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap(),
+        }
+    }
+
+    fn candidate(seq: u32, status: CandidateStatus) -> Candidate {
+        Candidate {
+            id: format!("c{seq}"),
+            generation: "g1".into(),
+            commit: format!("commit-{seq}"),
+            parent: None,
+            revises: (seq == 3).then(|| "c2".into()),
+            status,
+            metrics: vec![],
+            gate: None,
+            baseline_epoch: Some(0),
+            seq,
+        }
+    }
+
+    #[test]
+    fn summary_counts_the_budget_and_names_what_awaits_a_revision() {
+        let mut state = State::default();
+        state.generations.insert("g1".into(), generation(GenerationStatus::Open, 5));
+        state.current_generation = Some("g1".into());
+        for (seq, status) in [
+            (1, CandidateStatus::Keep),
+            (2, CandidateStatus::Revise),
+            (3, CandidateStatus::RejectGate),
+            (4, CandidateStatus::Crash),
+        ] {
+            let candidate = candidate(seq, status);
+            state.candidates.insert(candidate.id.clone(), candidate);
+        }
+        state.frontier = Some("c1".into());
+
+        let report = report_of(&state, OffsetDateTime::now_utc());
+        assert_eq!(report.stop_reason, None);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["generation"]["budget"]["seconds"]["max"], 3600);
+        assert_eq!(json["state"]["frontier"], "c1");
+        let generation = report.generation.unwrap();
+        assert_eq!((generation.budget.iterations.used, generation.budget.iterations.max), (4, 5));
+        assert_eq!(generation.frontier.unwrap().commit, "commit-1");
+        assert_eq!(generation.candidates.len(), 4);
+        let awaiting: Vec<String> =
+            generation.awaiting_revision.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(awaiting, ["c2"]);
+
+        // An exhausted budget is reported, and a closed lab shows its last generation.
+        state.generations.get_mut("g1").unwrap().budget.max_iterations = 4;
+        assert_eq!(report_of(&state, OffsetDateTime::now_utc()).stop_reason, Some("Budget".into()));
+        state.generations.get_mut("g1").unwrap().status = GenerationStatus::Closed;
+        state.generations.get_mut("g1").unwrap().close_reason = Some(CloseReason::Stalled);
+        state.current_generation = None;
+        let report = report_of(&state, OffsetDateTime::now_utc());
+        assert_eq!(report.stop_reason, None);
+        assert_eq!(report.generation.unwrap().close_reason, Some("Stalled".into()));
+
+        // No generation at all is an empty summary, not an error.
+        assert!(report_of(&State::default(), OffsetDateTime::now_utc()).generation.is_none());
+    }
+}
