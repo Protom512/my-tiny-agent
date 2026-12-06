@@ -13,8 +13,11 @@ pub struct Lab {
 }
 
 impl Lab {
+    /// The root becomes absolute: the work tree path reaches oracle and gate as text
+    /// (`LAB_RESULT_FILE`), and they resolve it against their own working directory.
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        Self { root: std::path::absolute(&root).unwrap_or(root) }
     }
 
     pub fn root(&self) -> &Path {
@@ -54,5 +57,21 @@ impl Lab {
     pub fn append(&self, state: &mut State, event: Event) -> Result<()> {
         fold::apply(state, &event)?;
         harness_core::log::append(&self.events(), &event)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_absolute_whatever_the_operator_passed() {
+        let work = Lab::new("some/relative/lab").work();
+        assert!(work.is_absolute(), "{}", work.display());
+        assert!(
+            work.ends_with(Path::new("some").join("relative").join("lab").join("work")),
+            "{}",
+            work.display()
+        );
     }
 }
