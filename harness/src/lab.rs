@@ -44,6 +44,11 @@ impl Lab {
         self.root.join("archive").join(generation)
     }
 
+    /// A candidate's worker directory: the prompt it was given and what it printed.
+    pub fn worker(&self, candidate: &str) -> PathBuf {
+        self.root.join("worker").join(candidate)
+    }
+
     /// State is always derived from the log. A missing log is an empty state.
     pub fn state(&self) -> Result<State> {
         let events = self.events();

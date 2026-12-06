@@ -25,6 +25,7 @@ fn run() -> harness_core::Result<ExitCode> {
         Some("init") => init(&args[1..]),
         Some("baseline") => baseline(&args[1..]),
         Some("evaluate") => evaluate(&args[1..]),
+        Some("propose") => propose(&args[1..]),
         Some("revise") => revise(&args[1..]),
         Some("promote") => promote(&args[1..]),
         Some("close") => close(&args[1..]),
@@ -37,7 +38,7 @@ fn run() -> harness_core::Result<ExitCode> {
         }
         None => {
             eprintln!(
-                "usage: harness <init|baseline|evaluate|revise|promote|close|status|measure|sandbox> [options]"
+                "usage: harness <init|baseline|evaluate|propose|revise|promote|close|status|measure|sandbox> [options]"
             );
             Ok(ExitCode::from(2))
         }
@@ -82,6 +83,26 @@ fn evaluate(args: &[String]) -> harness_core::Result<ExitCode> {
         "verdict": evaluation.verdict,
         "reason": evaluation.reason,
         "closed": evaluation.closed,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn propose(args: &[String]) -> harness_core::Result<ExitCode> {
+    let spec = flag(args, "--spec")?;
+    let lab = flag(args, "--lab")?;
+    let task = optional_flag(args, "--task");
+    let proposal = operations::propose(
+        &PathBuf::from(spec),
+        &PathBuf::from(lab),
+        task.as_deref().map(PathBuf::from).as_deref(),
+    )?;
+    print_json(&serde_json::json!({
+        "candidate": proposal.candidate,
+        "commit": proposal.commit,
+        "verdict": proposal.verdict,
+        "reason": proposal.reason,
+        "closed": proposal.closed,
+        "prompt": proposal.prompt,
     }))?;
     Ok(ExitCode::SUCCESS)
 }

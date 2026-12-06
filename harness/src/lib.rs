@@ -8,3 +8,4 @@ pub mod report;
 pub mod rules;
 pub mod sandbox;
 pub mod spec;
+pub mod worker;

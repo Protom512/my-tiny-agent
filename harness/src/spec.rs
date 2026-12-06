@@ -19,6 +19,9 @@ pub struct Spec {
     pub gate: GateSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<AcceptanceSpec>,
+    /// How `harness propose` runs its worker. Optional: every other command runs without it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposer: Option<ProposerSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +68,29 @@ pub struct GateSpec {
     pub env: BTreeMap<String, String>,
 }
 
+/// The worker job of `harness propose` (harness-design.md 10 I2): one subprocess per job.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposerSpec {
+    /// argv, run in the work tree with the prompt on stdin. argv[0] is resolved through PATH.
+    #[serde(default = "default_proposer_command")]
+    pub command: Vec<String>,
+    /// Wall-clock limit of the whole job, the process tree included.
+    #[serde(default = "default_proposer_timeout")]
+    pub timeout_sec: u64,
+    /// Added to the caller's environment.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+fn default_proposer_command() -> Vec<String> {
+    ["pi", "-p", "--no-session"].iter().map(|part| part.to_string()).collect()
+}
+
+fn default_proposer_timeout() -> u64 {
+    900
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcceptanceSpec {
@@ -90,6 +116,19 @@ pub enum ModelStateDefault {
     Unloaded,
     LoadedIdle,
     LoadedFixed,
+}
+
+impl ProposerSpec {
+    fn validate(&self) -> harness_core::Result<()> {
+        use harness_core::Error::Schema;
+        if self.command.is_empty() {
+            return Err(Schema("proposer.command is empty".into()));
+        }
+        if self.timeout_sec == 0 {
+            return Err(Schema("proposer.timeoutSec must be positive".into()));
+        }
+        Ok(())
+    }
 }
 
 impl Spec {
@@ -147,6 +186,17 @@ impl Spec {
             }
         }
         Ok(())
+    }
+
+    /// The proposer block `harness propose` runs, validated. Only `propose` requires the block;
+    /// `validate` leaves it alone so the other commands load such specs unchanged.
+    pub fn proposer(&self) -> harness_core::Result<&ProposerSpec> {
+        let proposer = self
+            .proposer
+            .as_ref()
+            .ok_or_else(|| harness_core::Error::Schema("spec has no proposer block".into()))?;
+        proposer.validate()?;
+        Ok(proposer)
     }
 
     /// The model state recorded in evidence. `loaded-fixed` has no profile here yet.
@@ -211,6 +261,44 @@ mod tests {
         value["generation"]["scope"]["current"] = serde_json::json!(["other"]);
         let spec: Spec = serde_json::from_value(value).unwrap();
         assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn proposer_block_is_optional_and_defaults() {
+        assert!(spec().proposer.is_none());
+        assert_eq!(
+            spec().proposer().unwrap_err().to_string(),
+            "schema: spec has no proposer block"
+        );
+        let mut value = raw();
+        value["proposer"] = serde_json::json!({});
+        let spec: Spec = serde_json::from_value(value).unwrap();
+        let proposer = spec.proposer().unwrap();
+        assert_eq!(proposer.command, ["pi", "-p", "--no-session"]);
+        assert_eq!((proposer.timeout_sec, proposer.env.clone()), (900, BTreeMap::new()));
+        // The block does not make the spec invalid for the other commands, even a broken one.
+        let mut value = raw();
+        value["proposer"] = serde_json::json!({ "command": [], "timeoutSec": 0 });
+        let spec: Spec = serde_json::from_value(value).unwrap();
+        spec.validate().unwrap();
+    }
+
+    #[test]
+    fn proposer_block_refuses_with_one_message() {
+        let mut value = raw();
+        value["proposer"] = serde_json::json!({ "command": [] });
+        let spec: Spec = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            spec.proposer().unwrap_err().to_string(),
+            "schema: proposer.command is empty"
+        );
+        let mut value = raw();
+        value["proposer"] = serde_json::json!({ "command": ["worker"], "timeoutSec": 0 });
+        let spec: Spec = serde_json::from_value(value).unwrap();
+        assert_eq!(
+            spec.proposer().unwrap_err().to_string(),
+            "schema: proposer.timeoutSec must be positive"
+        );
     }
 
     #[test]

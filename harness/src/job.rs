@@ -5,12 +5,15 @@
 
 use std::os::windows::io::AsRawHandle;
 use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY,
 };
 use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 
@@ -23,6 +26,8 @@ unsafe extern "system" {
 pub struct Limits {
     pub process_memory_bytes: usize,
     pub job_memory_bytes: usize,
+    /// Processes alive at once. Zero leaves the count unlimited: a worker job runs `cargo build`,
+    /// whose process tree is not the harness's to size.
     pub active_processes: u32,
     /// Total CPU time for the whole job. Zero means no CPU-time limit.
     pub cpu_seconds: u64,
@@ -53,10 +58,14 @@ impl Job {
         let job = Self { handle: handle as isize };
 
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_PROCESS_MEMORY
             | JOB_OBJECT_LIMIT_JOB_MEMORY
+            | if limits.active_processes > 0 {
+                JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+            } else {
+                0
+            }
             | if limits.cpu_seconds > 0 {
                 JOB_OBJECT_LIMIT_JOB_TIME
             } else {
@@ -128,6 +137,36 @@ impl Job {
         }
     }
 
+    /// Wait until no process is left in the job. Termination is asynchronous: a grandchild can
+    /// outlive `child.wait()` by a few milliseconds and still hold a file the caller wants gone.
+    /// False when processes remain after `limit`, or cannot be counted.
+    pub fn wait_empty(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            if self.active_processes() == Some(0) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn active_processes(&self) -> Option<u32> {
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle(),
+                JobObjectBasicAccountingInformation,
+                &mut info as *mut _ as *mut std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0).then_some(info.ActiveProcesses)
+    }
+
     fn handle(&self) -> HANDLE {
         self.handle as HANDLE
     }
@@ -165,6 +204,21 @@ mod tests {
         let status = child.wait().unwrap();
         assert!(status.success());
         assert_eq!(output, "hi\r\n");
+        assert!(job.wait_empty(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn zero_active_processes_leaves_the_count_unlimited() {
+        let limits = Limits { active_processes: 0, ..Limits::default() };
+        let job = Job::create(limits).unwrap();
+        let mut command = cmd("echo hi");
+        command.stdout(std::process::Stdio::piped());
+        let mut child = job.spawn(&mut command).unwrap();
+        let mut output = String::new();
+        child.stdout.take().unwrap().read_to_string(&mut output).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success());
+        assert_eq!(output, "hi\r\n");
     }
 
     #[test]
@@ -176,5 +230,6 @@ mod tests {
         job.terminate();
         let status = child.wait().unwrap();
         assert!(!status.success());
+        assert!(job.wait_empty(Duration::from_secs(10)));
     }
 }

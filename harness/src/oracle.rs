@@ -165,7 +165,7 @@ fn remove_if_present(path: &Path) -> Result<()> {
     }
 }
 
-fn read_all(mut source: impl Read) -> std::io::Result<Vec<u8>> {
+pub(crate) fn read_all(mut source: impl Read) -> std::io::Result<Vec<u8>> {
     let mut buffer = Vec::new();
     source.read_to_end(&mut buffer)?;
     Ok(buffer)
