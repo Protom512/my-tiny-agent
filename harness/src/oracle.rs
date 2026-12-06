@@ -27,6 +27,12 @@ const BASE_ENV: &[&str] = &[
     "HOMEPATH",
     "APPDATA",
     "LOCALAPPDATA",
+    // Where Windows keeps programs and their data. rustc finds the MSVC linker through these;
+    // without them it took Git's coreutils `link.exe` from PATH and every link failed.
+    "ProgramData",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "ProgramW6432",
 ];
 
 pub struct RawRun {
@@ -176,6 +182,13 @@ mod tests {
         assert_eq!(run.exit_code, Some(0));
         assert!(!run.timed_out);
         assert_eq!(run.stdout, b"hello\r\n");
+    }
+
+    #[test]
+    fn base_env_carries_program_locations() {
+        for name in ["ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"] {
+            assert!(BASE_ENV.contains(&name), "BASE_ENV lacks {name}");
+        }
     }
 
     #[test]
