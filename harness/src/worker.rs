@@ -4,8 +4,7 @@
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -124,9 +123,10 @@ pub struct WorkerRun {
     pub stderr: Vec<u8>,
 }
 
-/// How long processes the worker left behind may keep the output pipes open after it exited.
+/// How long processes the worker left behind may keep the job alive after it exited.
 const PIPE_GRACE: Duration = Duration::from_secs(5);
-/// How long terminating the job may take before the work tree is touched.
+/// How long terminating the job may take, and how long each reader or the writer may keep the
+/// run waiting for its last bytes.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
 
 /// Run `proposer.command` in `work` with the caller's environment plus `proposer.env`, and the
@@ -148,6 +148,12 @@ pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<Worker
         .args(args)
         .current_dir(work)
         .envs(&proposer.env)
+        // Plain text only: the commit subject is a stdout line, and color codes would mangle
+        // it. These overwrite whatever the caller's environment carries of the same names.
+        .env("NO_COLOR", "1")
+        .env("TERM", "dumb")
+        .env("CLICOLOR", "0")
+        .env("CLICOLOR_FORCE", "0")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -165,15 +171,20 @@ pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<Worker
         .stderr
         .take()
         .ok_or_else(|| Error::Runner("worker stderr pipe missing".into()))?;
-    let readers_done = Arc::new(AtomicUsize::new(0));
     // The prompt goes in on a thread: a large one must not deadlock against the output pipes.
-    // Dropping the handle at the end gives the worker EOF.
+    // Each thread hands its result to the run through a channel — a join with a bound, since
+    // an unbounded join waits for whatever process still holds the other end of the pipe.
     let writer = {
+        let (sender, receiver) = mpsc::channel();
         let prompt = prompt.to_vec();
-        thread::spawn(move || stdin.write_all(&prompt))
+        thread::spawn(move || {
+            let written = stdin.write_all(&prompt);
+            let _ = sender.send(written);
+        });
+        receiver
     };
-    let stdout_reader = spawn_reader(stdout, &readers_done);
-    let stderr_reader = spawn_reader(stderr, &readers_done);
+    let stdout_reader = spawn_reader(stdout);
+    let stderr_reader = spawn_reader(stderr);
 
     let deadline = started + Duration::from_secs(proposer.timeout_sec);
     let (exit_code, timed_out) = loop {
@@ -188,22 +199,18 @@ pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<Worker
         }
         thread::sleep(Duration::from_millis(20));
     };
-    // Children the worker left behind keep the pipes open; once it has exited they are orphans.
-    let grace = Instant::now() + PIPE_GRACE;
-    while readers_done.load(Ordering::SeqCst) < 2 && Instant::now() < grace {
-        thread::sleep(Duration::from_millis(20));
-    }
-    if readers_done.load(Ordering::SeqCst) < 2 {
+    // The worker's exit code is decided; processes it left behind change nothing
+    // (harness-design.md 8.6). Give the rest of the job a moment to end on its own, then take
+    // it down: a grandchild that inherited a pipe must not keep a reader or the writer
+    // waiting, and one that closed all three must not go on editing the tree.
+    if !job.wait_empty(PIPE_GRACE) {
         job.terminate();
+        job.wait_empty(EXIT_GRACE);
     }
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| Error::Runner("stdout reader panicked".into()))??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| Error::Runner("stderr reader panicked".into()))??;
+    let stdout = collect(stdout_reader, "stdout reader")?.unwrap_or_else(|| Ok(Vec::new()))?;
+    let stderr = collect(stderr_reader, "stderr reader")?.unwrap_or_else(|| Ok(Vec::new()))?;
     // A worker that exits without reading its prompt leaves the writer on a closed pipe.
-    let _ = writer.join();
+    let _ = collect(writer, "prompt writer");
     Ok(WorkerRun {
         exit_code,
         timed_out,
@@ -212,16 +219,22 @@ pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<Worker
     })
 }
 
-fn spawn_reader(
-    pipe: impl std::io::Read + Send + 'static,
-    readers_done: &Arc<AtomicUsize>,
-) -> thread::JoinHandle<std::io::Result<Vec<u8>>> {
-    let readers_done = Arc::clone(readers_done);
+fn spawn_reader(pipe: impl std::io::Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
+    let (sender, receiver) = mpsc::channel();
     thread::spawn(move || {
-        let bytes = read_all(pipe);
-        readers_done.fetch_add(1, Ordering::SeqCst);
-        bytes
-    })
+        let _ = sender.send(read_all(pipe));
+    });
+    receiver
+}
+
+/// The result a spawned thread hands over, at most `EXIT_GRACE` after the job went empty. A
+/// thread still silent then has nothing to hand over that matters: `None`.
+fn collect<T>(receiver: mpsc::Receiver<T>, what: &str) -> Result<Option<T>> {
+    match receiver.recv_timeout(EXIT_GRACE) {
+        Ok(value) => Ok(Some(value)),
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Runner(format!("{what} panicked"))),
+    }
 }
 
 /// The changed paths outside `universe`, sorted. Entries are literal file or directory paths:
@@ -242,15 +255,71 @@ fn inside(path: &str, entry: &str) -> bool {
     path == entry || path.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The commit subject of the worker's candidate: the first non-empty line of its stdout,
-/// trimmed and at most 72 characters; `candidate <id>` when stdout says nothing.
+/// The commit subject of the worker's candidate: the first stdout line that survives
+/// cleaning, at most 72 characters; `candidate <id>` when stdout says nothing usable.
 pub fn commit_subject(stdout: &[u8], candidate: &str) -> String {
     String::from_utf8_lossy(stdout)
         .lines()
-        .map(str::trim)
+        .map(plain_line)
         .find(|line| !line.is_empty())
-        .map(|line| line.chars().filter(|c| !c.is_control()).take(72).collect())
+        .map(|line| line.chars().take(72).collect())
         .unwrap_or_else(|| format!("candidate {candidate}"))
+}
+
+/// A stdout line as plain text: ANSI escape sequences gone, every other control character
+/// (C0, DEL, C1) a space, runs of whitespace one space, trimmed.
+fn plain_line(line: &str) -> String {
+    strip_ansi(line)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<&str>>()
+        .join(" ")
+}
+
+/// `ESC [ [0-9;?]* [ -/]* [@-~]` sequences and bare ESC bytes removed.
+fn strip_ansi(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            // A sequence is skipped whole, a stray ESC byte goes; both are ASCII, so a
+            // multi-byte character never begins inside a skipped span.
+            i = csi_end(bytes, i).unwrap_or(i + 1);
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("index at a char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// The index just past the CSI sequence starting at `start` (whose byte there is ESC), when
+/// the bytes after it follow the pattern.
+fn csi_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    if bytes.get(i).copied() != Some(b'[') {
+        return None;
+    }
+    i += 1;
+    while bytes
+        .get(i)
+        .copied()
+        .is_some_and(|c| c.is_ascii_digit() || c == b';' || c == b'?')
+    {
+        i += 1;
+    }
+    while bytes.get(i).copied().is_some_and(|c| (b' '..=b'/').contains(&c)) {
+        i += 1;
+    }
+    bytes
+        .get(i)
+        .copied()
+        .is_some_and(|c| (b'@'..=b'~').contains(&c))
+        .then_some(i + 1)
 }
 
 #[cfg(test)]
@@ -394,6 +463,16 @@ mod tests {
         assert_eq!(commit_subject(long.as_bytes(), "cand-x"), "x".repeat(72));
         assert_eq!(commit_subject(b"", "cand-x"), "candidate cand-x");
         assert_eq!(commit_subject(b" \r\n", "cand-x"), "candidate cand-x");
+    }
+
+    #[test]
+    fn commit_subject_is_plain_text() {
+        // ANSI sequences and control characters go; the 72-character cut comes after cleaning.
+        assert_eq!(commit_subject(b"\x1b[31m  halve \x1b[0m ms\x07\n", "cand-x"), "halve ms");
+        // A line that is empty after cleaning does not count.
+        assert_eq!(commit_subject(b"\x1b[7m\x1b[0m\nhalve ms\n", "cand-x"), "halve ms");
+        // A bare ESC byte goes, DEL counts as a control character.
+        assert_eq!(commit_subject(b"\x1b halve\x7f ms\n", "cand-x"), "halve ms");
     }
 
     fn stub(dir: &Path, script: &str) {

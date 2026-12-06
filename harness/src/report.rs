@@ -110,11 +110,10 @@ fn generation_report(
         .as_ref()
         .and_then(|id| candidates.iter().find(|candidate| &candidate.id == id))
         .map(CandidateReport::from);
-    let awaiting_revision = candidates
-        .iter()
-        .filter(|candidate| {
-            candidate.status == harness_core::state::CandidateStatus::Revise
-        })
+    // What still awaits a revision: the candidates `propose` and `revise` would continue from.
+    // A candidate a later candidate revises is no longer waiting.
+    let awaiting_revision = crate::operations::awaiting_revision(state, &generation.id)
+        .into_iter()
         .map(CandidateReport::from)
         .collect();
     let budget = &generation.budget;
@@ -202,7 +201,7 @@ mod tests {
             (1, CandidateStatus::Keep),
             (2, CandidateStatus::Revise),
             (3, CandidateStatus::RejectGate),
-            (4, CandidateStatus::Crash),
+            (4, CandidateStatus::Revise),
         ] {
             let candidate = candidate(seq, status);
             state.candidates.insert(candidate.id.clone(), candidate);
@@ -220,7 +219,9 @@ mod tests {
         assert_eq!(generation.candidates.len(), 4);
         let awaiting: Vec<String> =
             generation.awaiting_revision.iter().map(|c| c.id.clone()).collect();
-        assert_eq!(awaiting, ["c2"]);
+        // c2 was revised by c3 and no longer waits; c4 waits unrevised. The candidates list
+        // still shows both, the status of each unchanged.
+        assert_eq!(awaiting, ["c4"]);
 
         // An exhausted budget is reported, and a closed lab shows its last generation.
         state.generations.get_mut("g1").unwrap().budget.max_iterations = 4;

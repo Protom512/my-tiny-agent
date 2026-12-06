@@ -156,7 +156,7 @@ pub fn evaluate(
         revises: None,
         base: generation.base_commit.clone(),
     };
-    run_candidate(&spec, &lab, &mut state, &generation, commit, link, None)
+    run_candidate(&spec, &lab, &mut state, commit, link, None, true)
 }
 
 /// harness-design.md 8.3 "revision を提案": a new candidate whose parent and `revises` are the
@@ -200,7 +200,7 @@ pub fn revise(
         revises: Some(target.id.clone()),
         base: target.commit.clone(),
     };
-    run_candidate(&spec, &lab, &mut state, &generation, commit, link, None)
+    run_candidate(&spec, &lab, &mut state, commit, link, None, true)
 }
 
 /// What `harness propose` records and prints: the candidate plus its commit and prompt.
@@ -257,12 +257,14 @@ pub fn propose(
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
-    let (_epoch, baseline) = prelude(&lab, &mut state, &generation, &spec)?;
+    let (_epoch, baseline) = prelude(&lab, &mut state, &generation, &spec, true)?;
     require_clean_work(&lab)?;
     // The parent: the candidate awaiting a revision, else the frontier, else the base.
     let link = proposal_link(&state, &generation)?;
     let work = lab.work();
     git::run(&work, &["checkout", "--quiet", "--detach", &link.base])?;
+    // The repository as it is before the worker runs (harness-design.md 8.6).
+    let snapshot = git::snapshot_repo(&work)?;
 
     // The id exists before the worker runs: its directory carries it, and the prompt names it.
     let candidate = format!("cand-{}", Uuid::new_v4().simple());
@@ -287,44 +289,85 @@ pub fn propose(
     let prompt_path = worker.join("prompt.md");
     std::fs::write(&prompt_path, &prompt)?;
     let run = crate::worker::run(proposer, &work, &prompt)?;
-    std::fs::write(worker.join("stdout.txt"), &run.stdout)?;
-    std::fs::write(worker.join("stderr.txt"), &run.stderr)?;
-
-    if let Some(message) = refusal(&run, proposer.timeout_sec, &work, &generation.scope.universe)? {
-        if let Err(error) = git::discard_changes(&work, &link.base) {
-            eprintln!("harness: {error}");
+    // Everything between the worker's exit and the recording of the candidate cleans up after
+    // itself (harness-design.md 8.6): repository files first, then the edits.
+    let parent = link.base.clone();
+    let proposed = (|| -> std::result::Result<Proposal, ProposeError> {
+        std::fs::write(worker.join("stdout.txt"), &run.stdout)?;
+        std::fs::write(worker.join("stderr.txt"), &run.stderr)?;
+        if let Some(message) = refusal(
+            &run,
+            proposer.timeout_sec,
+            &work,
+            &parent,
+            &snapshot,
+            &generation.scope.universe,
+        )? {
+            return Err(ProposeError::Refused(message));
         }
-        return Err(ProposeError::Refused(message));
+        let subject = crate::worker::commit_subject(&run.stdout, &candidate);
+        let commit = git::commit_all_as(&work, &subject)?
+            .ok_or_else(|| ProposeError::Refused("worker left no changes".into()))?;
+        // Step 8: exactly like `evaluate --commit <sha>`, under the id the worker was given.
+        // The stop rules do not run here: they applied before the worker, and apply again only
+        // after the recording and the measurement — a candidate whose worker finished is never
+        // lost to the clock.
+        let evaluation = run_candidate(
+            &spec,
+            &lab,
+            &mut state,
+            Some(&commit),
+            link,
+            Some(candidate.clone()),
+            false,
+        )?;
+        Ok(Proposal {
+            candidate: evaluation.candidate,
+            commit,
+            verdict: evaluation.verdict,
+            reason: evaluation.reason,
+            closed: evaluation.closed,
+            prompt: prompt_path,
+        })
+    })();
+    match proposed {
+        Ok(proposal) => Ok(proposal),
+        Err(error) => {
+            // State on disk is the truth about the recording: a recorded candidate keeps its
+            // commit and its place at the frontier; anything else leaves the repository files
+            // and the work tree as they were at the parent.
+            let recorded = lab
+                .state()
+                .is_ok_and(|state| state.candidates.contains_key(&candidate));
+            if !recorded {
+                clean_up_after_worker(&work, &parent, &snapshot);
+            }
+            Err(error)
+        }
     }
-    let subject = crate::worker::commit_subject(&run.stdout, &candidate);
-    let commit = git::commit_all_as(&work, &subject)?
-        .ok_or_else(|| ProposeError::Refused("worker left no changes".into()))?;
-    // Step 8: exactly like `evaluate --commit <sha>`, under the id the worker was given.
-    let evaluation = run_candidate(
-        &spec,
-        &lab,
-        &mut state,
-        &generation,
-        Some(&commit),
-        link,
-        Some(candidate),
-    )?;
-    Ok(Proposal {
-        candidate: evaluation.candidate,
-        commit,
-        verdict: evaluation.verdict,
-        reason: evaluation.reason,
-        closed: evaluation.closed,
-        prompt: prompt_path,
-    })
 }
 
-/// Why the worker's run records nothing (harness-design.md 8.6): it timed out, failed, left
-/// nothing, or edited outside the universe. `None` when its edits may be committed.
+/// Undo a run that records nothing: the repository files go back first — the worker's own
+/// exclude rule must not hide its files from the discard — then the edits go. Errors are
+/// printed: the operator needs the original failure, not the cleanup's.
+fn clean_up_after_worker(work: &Path, parent: &str, snapshot: &git::RepoSnapshot) {
+    if let Err(error) = git::restore_repo(work, snapshot) {
+        eprintln!("harness: {error}");
+    }
+    if let Err(error) = git::discard_changes(work, parent) {
+        eprintln!("harness: {error}");
+    }
+}
+
+/// Why the worker's run records nothing (harness-design.md 8.6): it timed out, failed, moved
+/// HEAD, edited the repository's configuration, left nothing, or edited outside the universe.
+/// `None` when its edits may be committed.
 fn refusal(
     run: &crate::worker::WorkerRun,
     timeout_sec: u64,
     work: &Path,
+    base: &str,
+    snapshot: &git::RepoSnapshot,
     universe: &[String],
 ) -> Result<Option<String>> {
     if run.timed_out {
@@ -335,6 +378,14 @@ fn refusal(
             .exit_code
             .map_or("unknown".to_string(), |code| code.to_string());
         return Ok(Some(format!("worker exited with code {code}")));
+    }
+    // HEAD is where `propose` left it, and the repository's configuration — `.git/config`, the
+    // exclude rule, the hooks — is what it was before the worker ran.
+    if git::head(work)?.as_str() != base {
+        return Ok(Some("worker moved HEAD".into()));
+    }
+    if git::snapshot_repo(work)? != *snapshot {
+        return Ok(Some("worker edited the repository's configuration".into()));
     }
     let changes = git::changes(work)?;
     if changes.is_empty() {
@@ -353,8 +404,9 @@ struct Link {
     base: String,
 }
 
-/// The candidates of `generation` waiting in `revise` that nothing revises yet.
-fn awaiting_revision<'a>(state: &'a State, generation: &str) -> Vec<&'a Candidate> {
+/// The candidates of `generation` waiting in `revise` that nothing revises yet: what `propose`
+/// and `revise` continue from, and what `harness status` still awaits a revision.
+pub(crate) fn awaiting_revision<'a>(state: &'a State, generation: &str) -> Vec<&'a Candidate> {
     state
         .candidates_of(generation)
         .into_iter()
@@ -410,14 +462,20 @@ fn proposal_link(state: &State, generation: &Generation) -> Result<Link> {
 }
 
 /// What every candidate needs first (harness-design.md 7): the stop rules, which may close the
-/// generation, then a baseline the verdict can be judged against.
+/// generation, then a baseline the verdict can be judged against. `apply_stop_rules` is false
+/// for `propose`'s candidate: the rules ran before the worker, and run again only after the
+/// candidate is recorded and measured — a candidate whose worker finished is never lost to the
+/// clock.
 fn prelude(
     lab: &Lab,
     state: &mut State,
     generation: &Generation,
     spec: &Spec,
+    apply_stop_rules: bool,
 ) -> Result<(u32, BaselineStats)> {
-    if let Some(reason) = close_if_stopped(lab, state)? {
+    if apply_stop_rules
+        && let Some(reason) = close_if_stopped(lab, state)?
+    {
         return Err(Error::Runner(format!(
             "generation closed ({reason:?}); open a new one"
         )));
@@ -440,12 +498,13 @@ fn run_candidate(
     spec: &Spec,
     lab: &Lab,
     state: &mut State,
-    generation: &Generation,
     commit: Option<&str>,
     link: Link,
     named: Option<String>,
+    apply_stop_rules: bool,
 ) -> Result<Evaluation> {
-    let (epoch, baseline) = prelude(lab, state, generation, spec)?;
+    let generation = open_generation(state)?.clone();
+    let (epoch, baseline) = prelude(lab, state, &generation, spec, apply_stop_rules)?;
 
     require_clean_work(lab)?;
     if let Some(commit) = commit {
@@ -767,13 +826,71 @@ mod tests {
         "exit /b 0\r\n"
     );
     /// The stub worker of `propose`: reads its prompt, copies a copy of stdin to
-    /// `%PROPOSER_PROMPT_COPY%`, then does what `%PROPOSER_MODE%` says.
+    /// `%PROPOSER_PROMPT_COPY%`, then does what `%PROPOSER_MODE%` says. The modes that leave
+    /// processes behind exit before `findstr`, so the prompt stays unread.
     const STUB_CMD: &str = concat!(
         "@echo off\r\n",
+        "if \"%PROPOSER_MODE%\" == \"hold-stdin\" (\r\n",
+        // A grandchild that inherited the worker's stdin but sent stdout and stderr to nul
+        // keeps the prompt pipe open: the readers finish, the job stays alive.
+        "  start /B \"\" cmd /D /Q /C \"ping -n 60 127.0.0.1 > nul\" >nul 2>&1\r\n",
+        "  echo halve ms\r\n",
+        "  exit /b 0\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"stray\" (\r\n",
+        // A grandchild that closed all three pipes writes into the tree after the worker
+        // exited: the change list must wait until the job is empty.
+        "  start /B \"\" cmd /D /Q /C \"ping -n 3 127.0.0.1 > nul & echo late > stray.txt & ping -n 60 127.0.0.1 > nul\" <nul >nul 2>&1\r\n",
+        "  echo halve ms\r\n",
+        "  exit /b 0\r\n",
+        ")\r\n",
         "findstr \"^\" > \"%PROPOSER_PROMPT_COPY%\"\r\n",
         "if \"%PROPOSER_MODE%\" == \"fail\" exit /b 3\r\n",
         "if \"%PROPOSER_MODE%\" == \"none\" exit /b 0\r\n",
         "if \"%PROPOSER_MODE%\" == \"sleep\" ping -n 30 127.0.0.1 >nul\r\n",
+        "if \"%PROPOSER_MODE%\" == \"slow\" (\r\n",
+        "  ping -n 3 127.0.0.1 >nul\r\n",
+        "  copy /Y improved.json result.json >nul\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"stage\" (\r\n",
+        "  copy /Y improved.json result.json >nul\r\n",
+        "  git add -A\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"stage-outside\" (\r\n",
+        "  echo x > notes.txt\r\n",
+        "  git add -A\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"move-head\" (\r\n",
+        "  echo moved > moved.txt\r\n",
+        "  git add moved.txt\r\n",
+        "  git commit --quiet -m moved\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"repo-config\" (\r\n",
+        // A valid line: the HEAD check must still pass so the configuration check is the one
+        // that fires.
+        "  echo [worker] ran = yes >> .git\\config\r\n",
+        "  echo *.txt > .git\\info\\exclude\r\n",
+        "  echo rem > .git\\hooks\\worker.cmd\r\n",
+        "  copy /Y improved.json result.json >nul\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"nested\" (\r\n",
+        "  mkdir nested\r\n",
+        "  cd nested\r\n",
+        "  git init --quiet\r\n",
+        "  echo x > file.txt\r\n",
+        "  cd ..\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"ignore\" (\r\n",
+        "  echo hidden.txt > .gitignore\r\n",
+        "  echo x > hidden.txt\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"ansi\" (\r\n",
+        concat!(
+            "  echo \x1b[7m\x1b[0m\r\n",
+            "  echo \x1b[31m halve \x1b[0m ms\x07\r\n",
+        ),
+        "  copy /Y improved.json result.json >nul\r\n",
+        ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"outside\" (\r\n",
         "  mkdir other 2>nul\r\n",
         "  echo x > notes.txt\r\n",
@@ -831,7 +948,19 @@ mod tests {
 
     /// A spec whose proposer runs the stub worker in `mode`, with `timeout_sec` for the job.
     fn write_proposer_spec(path: &Path, base: &str, mode: &str, timeout_sec: u64) {
+        write_proposer_spec_with_seconds(path, base, mode, timeout_sec, 60);
+    }
+
+    /// The same, with the generation's clock set to `max_seconds`.
+    fn write_proposer_spec_with_seconds(
+        path: &Path,
+        base: &str,
+        mode: &str,
+        timeout_sec: u64,
+        max_seconds: u64,
+    ) {
         let mut spec = spec_json(base, 10);
+        spec["generation"]["budget"]["maxSeconds"] = max_seconds.into();
         spec["proposer"] = serde_json::json!({
             "command": ["cmd", "/D", "/Q", "/C", "stub.cmd"],
             "timeoutSec": timeout_sec,
@@ -1222,6 +1351,219 @@ mod tests {
     #[test]
     fn propose_refuses_out_of_scope_edits_with_the_message_alone() {
         assert_refused("outside", 30, "worker edited out of scope: notes.txt, other/x.txt");
+    }
+
+    /// Step 6 lists what differs from HEAD and what is untracked: a worker that stages its
+    /// edits with `git add -A` still has changes, and a file it staged outside the scope is
+    /// named (harness-design.md 9.5).
+    #[test]
+    fn propose_lists_staged_changes_and_names_a_staged_out_of_scope_file() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "stage", 30);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        let proposal = propose(&spec_path, &lab, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        let lab = Lab::new(&lab);
+        assert_eq!(git::head(&lab.work()).unwrap(), proposal.commit);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        let frontier = proposal.commit;
+
+        // The same edit, but staged together with a file outside the scope.
+        write_proposer_spec(&spec_path, &base, "stage-outside", 30);
+        let error = propose(&spec_path, lab.root(), None).unwrap_err().to_string();
+        assert_eq!(error, "worker edited out of scope: notes.txt");
+        let lab = Lab::new(lab.root());
+        assert_eq!(git::head(&lab.work()).unwrap(), frontier);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        assert!(!lab.work().join("notes.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A worker that commits on its own has moved HEAD: its run is refused and undone, the
+    /// work tree back at the parent commit (harness-design.md 8.6).
+    #[test]
+    fn propose_refuses_a_worker_that_moved_head() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "move-head", 30);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert_eq!(error, "worker moved HEAD");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert!(state.candidates.is_empty());
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        assert!(!lab.work().join("moved.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A worker that edits the repository's configuration — `.git/config`, the exclude rule
+    /// or a hook — is refused, and the files go back before the edits are discarded
+    /// (harness-design.md 8.6).
+    #[test]
+    fn propose_refuses_a_worker_that_edits_the_repository_and_restores_it() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "repo-config", 30);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        let before = git::snapshot_repo(&Lab::new(&lab).work()).unwrap();
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert_eq!(error, "worker edited the repository's configuration");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert!(state.candidates.is_empty());
+        // The repository is what it was before the worker ran.
+        assert_eq!(git::snapshot_repo(&lab.work()).unwrap(), before);
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The discard removes what a real worker leaves behind: a nested repository it added,
+    /// and the files its own `.gitignore` hides — the second clean pass sees the tree without
+    /// the rule (harness-design.md 8.6).
+    #[test]
+    fn propose_discards_nested_repositories_and_ignored_files() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        for (mode, leftover) in [("nested", "nested"), ("ignore", "hidden.txt")] {
+            write_proposer_spec(&spec_path, &base, mode, 30);
+            let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+            assert!(error.starts_with("worker edited out of scope"), "{mode}: {error}");
+            let lab = Lab::new(&lab);
+            assert_eq!(git::head(&lab.work()).unwrap(), base, "{mode}");
+            assert!(git::is_clean(&lab.work()).unwrap(), "{mode}");
+            assert!(!lab.work().join(leftover).exists(), "{mode}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A grandchild that inherited the worker's stdin but redirected stdout and stderr keeps
+    /// the prompt pipe open: the job is terminated, the writer does not wait for it, and the
+    /// run returns in time (harness-design.md 10 I2).
+    #[test]
+    fn propose_reaps_a_grandchild_that_holds_stdin() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "hold-stdin", 30);
+        init(&spec_path, &lab, &subject).unwrap();
+        // A prompt larger than a pipe's 64 KiB buffer: the writer blocks until the job is gone.
+        let task = root.join("task.md");
+        fs::write(&task, format!("Make it fast.\n{}\n", "x".repeat(120_000))).unwrap();
+
+        let started = std::time::Instant::now();
+        let error = propose(&spec_path, &lab, Some(&task)).unwrap_err().to_string();
+        assert_eq!(error, "worker left no changes");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "the run took {:?}",
+            started.elapsed()
+        );
+        let lab = Lab::new(&lab);
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A grandchild that closed all three pipes goes on editing the tree: the change list
+    /// waits until the job is empty, so its file is named and discarded (harness-design.md 10
+    /// I2).
+    #[test]
+    fn propose_reaps_a_grandchild_that_keeps_editing_the_tree() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "stray", 30);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert_eq!(error, "worker edited out of scope: stray.txt");
+        let lab = Lab::new(&lab);
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        assert!(!lab.work().join("stray.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The subject is plain text: the first stdout line that survives cleaning — ANSI escapes
+    /// gone, control characters spaces, whitespace collapsed.
+    #[test]
+    fn propose_takes_a_plain_text_subject() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "ansi", 30);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        let proposal = propose(&spec_path, &lab, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        let lab = Lab::new(&lab);
+        assert_eq!(
+            git::run(&lab.work(), &["log", "-1", "--format=%s"]).unwrap(),
+            "halve ms"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The clock cannot eat a finished candidate: when the budget runs out during the run,
+    /// the candidate is still recorded and measured, and `propose` prints its JSON with
+    /// `closed` set (harness-design.md 6).
+    #[test]
+    fn propose_records_the_candidate_when_the_budget_runs_out_during_the_run() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        // The generation expires while the stub worker sleeps for about two seconds.
+        write_proposer_spec_with_seconds(&spec_path, &base, "slow", 30, 2);
+        let opened = init(&spec_path, &lab, &subject).unwrap();
+
+        let proposal = propose(&spec_path, &lab, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        assert_eq!(proposal.closed, Some(CloseReason::Budget));
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert!(state.candidates.contains_key(&proposal.candidate));
+        assert_eq!(state.frontier.as_deref(), Some(proposal.candidate.as_str()));
+        assert_eq!(state.current_generation, None);
+        assert_eq!(
+            state.generations[&opened.generation].close_reason,
+            Some(CloseReason::Budget)
+        );
+        // The closed generation is archived with the work tree at the candidate's commit.
+        assert_eq!(
+            git::head(&lab.archive(&opened.generation).join("code")).unwrap(),
+            proposal.commit
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     /// A spec without a proposer block, or with a broken one, refuses `propose` before anything

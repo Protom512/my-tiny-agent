@@ -119,48 +119,134 @@ fn commit_all_with(work: &Path, message: &str, identity: &[(&str, &str)]) -> Res
     Ok(Some(head(work)?))
 }
 
-/// Modified and untracked paths, not ignored, relative to the repository root with `/` separators.
-/// Deleted files count. `-z` gives the paths raw: the porcelain format quotes unusual ones.
+/// Everything in the work tree that differs from `HEAD` and is not ignored: tracked paths
+/// that changed — modified, deleted or added to the index, staged or not — plus untracked
+/// paths. The union, sorted, without duplicates, relative to the repository root with `/`
+/// separators. `-z` gives the paths raw: the porcelain format quotes unusual ones.
 pub fn changes(repo: &Path) -> Result<Vec<String>> {
-    let output = run(
-        repo,
-        &[
-            "ls-files",
-            "--modified",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-    )?;
-    Ok(output
+    let mut listed: Vec<String> = run(repo, &["diff", "--name-only", "-z", "HEAD"])?
         .split('\0')
         .filter(|path| !path.is_empty())
         .map(str::to_string)
-        .collect())
+        .collect();
+    listed.extend(
+        run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?
+            .split('\0')
+            .filter(|path| !path.is_empty())
+            .map(str::to_string),
+    );
+    listed.sort();
+    listed.dedup();
+    Ok(listed)
 }
 
 /// Drop every uncommitted change in the disposable work tree and leave it at `commit`:
-/// tracked edits, staged changes and untracked files go, ignored files may stay.
+/// `reset --hard` moves HEAD back to `commit` (a worker may have committed) and resets the
+/// tracked files, staged or not; `clean -ffd` removes untracked files and directories,
+/// nested repositories included; ignored files may stay. No objects are written — the run
+/// this undoes may have failed precisely because git cannot write.
 pub fn discard_changes(work: &Path, commit: &str) -> Result<()> {
-    // A file a dying process still holds makes `clean` fail or skip it; a moment later it is gone.
-    let mut failure = Error::Runner("work tree is not clean".into());
-    for attempt in 0..3 {
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        // Untracked files first: one where `checkout` writes a file would block the checkout.
-        if let Err(error) = run(work, &["clean", "--quiet", "--force", "-d"]) {
-            failure = error;
-            continue;
-        }
-        run(work, &["reset", "--hard", "--quiet"])?;
-        run(work, &["checkout", "--quiet", "--detach", commit])?;
-        if is_clean(work)? {
-            return Ok(());
-        }
-        failure = Error::Runner(format!("work tree is not clean at {commit}"));
+    run(work, &["reset", "--hard", "--quiet", commit])?;
+    // The first pass still sees the rules the worker wrote: a `.gitignore` it left behind can
+    // hide its own files from this one pass. One more pass, never more than two.
+    run(work, &["clean", "--quiet", "--force", "-ffd"])?;
+    if !is_clean(work)? {
+        run(work, &["clean", "--quiet", "--force", "-ffd"])?;
     }
-    Err(failure)
+    Ok(())
+}
+
+/// The repository files a worker can reach from inside the work tree (harness-design.md 8.6):
+/// the bytes of `.git/config` and `.git/info/exclude`, and of every regular file directly in
+/// `.git/hooks`. `None` is a file the worker deleted. Other files under `.git` are a known
+/// gap, not this snapshot's business.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoSnapshot {
+    config: Option<Vec<u8>>,
+    exclude: Option<Vec<u8>>,
+    hooks: Vec<(String, Vec<u8>)>,
+}
+
+/// The work tree's repository as it is before the worker runs.
+pub fn snapshot_repo(work: &Path) -> Result<RepoSnapshot> {
+    let git = work.join(".git");
+    let config = read_optional(&git.join("config"))?;
+    let exclude = read_optional(&git.join("info").join("exclude"))?;
+    let mut hooks = Vec::new();
+    let read = match std::fs::read_dir(git.join("hooks")) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RepoSnapshot { config, exclude, hooks });
+        }
+        Err(error) => return Err(error.into()),
+    };
+    for entry in read {
+        let entry = entry?;
+        // Only regular files count; a symlink or a directory is not part of the comparison.
+        if entry.file_type()?.is_file() {
+            hooks.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read(entry.path())?,
+            ));
+        }
+    }
+    hooks.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(RepoSnapshot { config, exclude, hooks })
+}
+
+/// The bytes of a file that may be gone.
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Put the repository files back the way `snapshot_repo` saw them: rewrite what changed or
+/// went missing, delete what was added. Files already as snapshotted are left untouched.
+pub fn restore_repo(work: &Path, snapshot: &RepoSnapshot) -> Result<()> {
+    let git = work.join(".git");
+    write_back(&git.join("config"), snapshot.config.as_deref())?;
+    write_back(&git.join("info").join("exclude"), snapshot.exclude.as_deref())?;
+    for (name, bytes) in &snapshot.hooks {
+        write_back(&git.join("hooks").join(name), Some(bytes))?;
+    }
+    let read = match std::fs::read_dir(git.join("hooks")) {
+        Ok(read) => read,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in read {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if entry.file_type()?.is_file() && !snapshot.hooks.iter().any(|(kept, _)| *kept == name) {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Write `bytes` back to `path`, or delete the file when there are none — what was snapshotted
+/// as absent must not be there. A file already as it should be is left untouched.
+fn write_back(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
+    match bytes {
+        Some(bytes) => {
+            if std::fs::read(path).is_ok_and(|current| current == bytes) {
+                return Ok(());
+            }
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(path, bytes)?;
+            Ok(())
+        }
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        },
+    }
 }
 
 /// Fetch a commit from the work clone into the subject without checking anything out.
@@ -251,9 +337,11 @@ mod tests {
         fs::create_dir_all(work.join("target/x")).unwrap();
         fs::write(work.join("target/x/y"), "ignored").unwrap();
         fs::write(work.join("n.txt"), "new").unwrap();
+        fs::write(work.join("staged.txt"), "staged").unwrap();
+        run(&work, &["add", "staged.txt"]).unwrap();
         let mut listed = changes(&work).unwrap();
         listed.sort();
-        assert_eq!(listed, [".gitignore", "a.txt", "b.txt", "n.txt"]);
+        assert_eq!(listed, [".gitignore", "a.txt", "b.txt", "n.txt", "staged.txt"]);
         fs::remove_dir_all(subject).unwrap();
         fs::remove_dir_all(work).unwrap();
     }
@@ -278,6 +366,35 @@ mod tests {
         assert!(!work.join("staged.txt").exists());
         assert_eq!(fs::read_to_string(work.join("a.txt")).unwrap(), "one");
         assert!(work.join("keep.me").exists());
+        fs::remove_dir_all(subject).unwrap();
+        fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn restore_repo_puts_the_configuration_files_back() {
+        let (subject, base) = repo_with_commit();
+        let work = temp_dir();
+        clone_at(&subject, &work, &base).unwrap();
+        fs::write(work.join(".git/info/exclude"), "keep.me\n").unwrap();
+        fs::write(work.join(".git/hooks/probe.cmd"), "@echo off\r\n").unwrap();
+        let snapshot = snapshot_repo(&work).unwrap();
+        fs::write(work.join(".git/config"), "[core]\n\tbroken = true\n").unwrap();
+        fs::remove_file(work.join(".git/info/exclude")).unwrap();
+        fs::write(work.join(".git/hooks/probe.cmd"), "@echo sabotaged\r\n").unwrap();
+        fs::write(work.join(".git/hooks/extra.cmd"), "@echo extra\r\n").unwrap();
+        restore_repo(&work, &snapshot).unwrap();
+        // The config parses again, and matches what was snapshotted byte for byte.
+        let restored = snapshot_repo(&work).unwrap();
+        assert_eq!(restored, snapshot);
+        assert_eq!(
+            fs::read_to_string(work.join(".git/info/exclude")).unwrap(),
+            "keep.me\n"
+        );
+        assert_eq!(
+            fs::read_to_string(work.join(".git/hooks/probe.cmd")).unwrap(),
+            "@echo off\r\n"
+        );
+        assert!(!work.join(".git/hooks/extra.cmd").exists());
         fs::remove_dir_all(subject).unwrap();
         fs::remove_dir_all(work).unwrap();
     }
