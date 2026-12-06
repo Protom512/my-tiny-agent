@@ -43,6 +43,10 @@ pub struct ObjectiveSpec {
     pub min_effect: f64,
     /// Relative spread above which the oracle is invalid, e.g. 0.10 for 10%.
     pub max_relative_spread: f64,
+    /// Value that closes the generation once a kept candidate reaches it (harness-design.md 7).
+    /// Optional: a generation may run to its budget instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

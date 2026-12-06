@@ -7,7 +7,7 @@ use harness_core::state::{Candidate, Generation, GenerationStatus, TransformClas
 use serde::Serialize;
 use time::OffsetDateTime;
 
-use crate::{lab::Lab, rules};
+use crate::{lab::Lab, rules, spec::ObjectiveSpec, spec::Spec};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,11 +66,23 @@ pub struct CandidateReport {
 }
 
 pub fn report(lab_root: &Path) -> harness_core::Result<Report> {
-    let state = Lab::new(lab_root).state()?;
-    Ok(report_of(&state, OffsetDateTime::now_utc()))
+    let lab = Lab::new(lab_root);
+    let state = lab.state()?;
+    // The lab's own copy of the spec carries the target rule; without it the budget and stall
+    // rules alone decide.
+    let objective = Spec::load(&lab.spec()).ok().map(|(spec, _)| spec.objective);
+    Ok(report_of_with(&state, objective.as_ref(), OffsetDateTime::now_utc()))
 }
 
 pub fn report_of(state: &harness_core::state::State, now: OffsetDateTime) -> Report {
+    report_of_with(state, None, now)
+}
+
+fn report_of_with(
+    state: &harness_core::state::State,
+    objective: Option<&ObjectiveSpec>,
+    now: OffsetDateTime,
+) -> Report {
     let generation = state
         .current_generation
         .as_ref()
@@ -85,7 +97,7 @@ pub fn report_of(state: &harness_core::state::State, now: OffsetDateTime) -> Rep
     let stop_reason = generation
         .as_ref()
         .filter(|generation| generation.status == GenerationStatus::Open)
-        .and_then(|generation| rules::stop_reason(state, &generation.id, now))
+        .and_then(|generation| rules::stop_reason(state, &generation.id, now, objective))
         .map(|reason| format!("{reason:?}"));
     let generation = generation.map(|generation| generation_report(state, &generation, now));
     Report {

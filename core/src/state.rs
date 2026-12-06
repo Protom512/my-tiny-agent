@@ -57,6 +57,8 @@ pub enum CloseReason {
     Stalled,
     Promoted,
     Human,
+    /// A kept candidate reached `objective.target` (harness-design.md 7).
+    Target,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

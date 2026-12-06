@@ -1,6 +1,8 @@
-//! Stop rules of the operational planner (harness-design.md 7, 8.3 "close").
-//! Pure functions over state; nothing here runs a measurement.
+//! Stop rules of the operational planner (harness-design.md 7, 8.3 "close"), and the stop
+//! decision of the unattended loop. Pure functions over state; nothing here runs a measurement.
 
+use crate::spec::ObjectiveSpec;
+use harness_core::result::Direction;
 use harness_core::state::{CandidateStatus, CloseReason, Generation, State};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -9,6 +11,16 @@ use time::OffsetDateTime;
 const NO_KEEP_LIMIT: usize = 5;
 /// "同じ方向の gate 失敗 2 回"
 const GATE_FAILURE_LIMIT: usize = 2;
+/// Refused proposals in a row that end an unattended loop.
+pub const REFUSAL_LIMIT: usize = 5;
+
+/// Why an unattended loop stops. `Closed` also covers a lab that never opened a generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopStop {
+    Closed,
+    Runs,
+    Refusals,
+}
 
 /// Iterations (proposed candidates) and seconds since the generation opened.
 /// Tokens are not counted: the proposer that would report them does not exist yet.
@@ -20,12 +32,25 @@ pub fn budget_used(state: &State, generation: &Generation, now: OffsetDateTime) 
     (iterations, seconds)
 }
 
-/// Why the generation must close, or None while it may continue.
-pub fn stop_reason(state: &State, generation: &str, now: OffsetDateTime) -> Option<CloseReason> {
+/// Why the generation must close, or None while it may continue. `objective` carries the
+/// optional target rule; None keeps the budget and stall rules only.
+pub fn stop_reason(
+    state: &State,
+    generation: &str,
+    now: OffsetDateTime,
+    objective: Option<&ObjectiveSpec>,
+) -> Option<CloseReason> {
     let generation = match state.generations.get(generation) {
         Some(generation) => generation,
         None => return None,
     };
+    // The target comes first: a generation whose last allowed candidate reaches it closes
+    // as target, not budget.
+    if let Some(objective) = objective
+        && target_reached(state, generation, objective)
+    {
+        return Some(CloseReason::Target);
+    }
     let (iterations, seconds) = budget_used(state, generation, now);
     if iterations >= generation.budget.max_iterations as usize
         || seconds >= generation.budget.max_seconds
@@ -59,12 +84,57 @@ pub fn stop_reason(state: &State, generation: &str, now: OffsetDateTime) -> Opti
     None
 }
 
+/// The target rule: a kept candidate's value of the objective metric reaches `objective.target`.
+/// A candidate that failed the gate never triggers it, whatever its metric: only a keep does.
+pub fn target_reached(state: &State, generation: &Generation, objective: &ObjectiveSpec) -> bool {
+    let Some(target) = objective.target else {
+        return false;
+    };
+    state.candidates_of(&generation.id).into_iter().any(|candidate| {
+        candidate.status == CandidateStatus::Keep
+            && candidate
+                .metrics
+                .iter()
+                .find(|metric| metric.name == objective.metric)
+                .is_some_and(|metric| reaches(metric.value, target, objective.direction))
+    })
+}
+
+/// `value` meets `target` in the objective's direction.
+pub fn reaches(value: f64, target: f64, direction: Direction) -> bool {
+    match direction {
+        Direction::Higher => value >= target,
+        Direction::Lower => value <= target,
+    }
+}
+
+/// The unattended loop's decision: go on, or stop for the first reason that applies — the
+/// generation closed (or never opened), the run limit was made, or five proposals in a row
+/// were refused. Pure over the state read from disk.
+pub fn loop_stop(
+    state: &State,
+    runs: usize,
+    consecutive_refusals: usize,
+    run_limit: Option<usize>,
+) -> Option<LoopStop> {
+    if state.current_generation.is_none() {
+        return Some(LoopStop::Closed);
+    }
+    if run_limit.is_some_and(|limit| runs >= limit) {
+        return Some(LoopStop::Runs);
+    }
+    if consecutive_refusals >= REFUSAL_LIMIT {
+        return Some(LoopStop::Refusals);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use harness_core::event::{
         BaselineMeasured, CandidateMeasured, CandidateProposed, CandidateVerdict, Event,
-        EventBody, GenerationOpened,
+        EventBody, GenerationClosed, GenerationOpened,
     };
     use harness_core::fold;
     use harness_core::result::{Direction, GateResult, GateStatus, Metric};
@@ -177,7 +247,20 @@ mod tests {
 
     fn reason(verdicts: &[Verdict], max_iterations: u32) -> Option<CloseReason> {
         let state = generation_with(verdicts, max_iterations);
-        stop_reason(&state, "g1", OffsetDateTime::now_utc())
+        stop_reason(&state, "g1", OffsetDateTime::now_utc(), None)
+    }
+
+    /// The test spec's objective: `ms`, lower is better, with the given target.
+    fn objective(target: Option<f64>) -> ObjectiveSpec {
+        serde_json::from_value(serde_json::json!({
+            "metric": "ms",
+            "direction": "lower",
+            "reps": 5,
+            "minEffect": 0.02,
+            "maxRelativeSpread": 0.1,
+            "target": target,
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -212,11 +295,95 @@ mod tests {
         let mut state = generation_with(&[], 100);
         state.generations.get_mut("g1").unwrap().budget.max_seconds = 60;
         let opened = OffsetDateTime::parse(&state.generations["g1"].opened_at, &Rfc3339).unwrap();
-        assert_eq!(stop_reason(&state, "g1", opened + Duration::seconds(59)), None);
+        assert_eq!(stop_reason(&state, "g1", opened + Duration::seconds(59), None), None);
         assert_eq!(
-            stop_reason(&state, "g1", opened + Duration::seconds(61)),
+            stop_reason(&state, "g1", opened + Duration::seconds(61), None),
             Some(CloseReason::Budget)
         );
-        assert_eq!(stop_reason(&state, "missing", opened), None);
+        assert_eq!(stop_reason(&state, "missing", opened, None), None);
+    }
+
+    #[test]
+    fn a_kept_candidate_at_the_target_closes_as_target() {
+        // The helper measures every candidate at 100 ms; the target is met exactly.
+        let state = generation_with(&[Verdict::Keep], 100);
+        let at_target = objective(Some(100.0));
+        assert_eq!(
+            stop_reason(&state, "g1", OffsetDateTime::now_utc(), Some(&at_target)),
+            Some(CloseReason::Target)
+        );
+        assert!(target_reached(&state, &state.generations["g1"], &at_target));
+        // Short of the target the generation goes on, and without a target the rule never
+        // fires.
+        let below_target = objective(Some(99.0));
+        assert_eq!(
+            stop_reason(&state, "g1", OffsetDateTime::now_utc(), Some(&below_target)),
+            None
+        );
+        assert!(!target_reached(&state, &state.generations["g1"], &objective(None)));
+    }
+
+    #[test]
+    fn only_a_keep_triggers_the_target() {
+        // The metric reaches the target, but the gate failed: revise, not keep.
+        let state = generation_with(&[Verdict::Revise], 100);
+        let objective = objective(Some(100.0));
+        assert_eq!(
+            stop_reason(&state, "g1", OffsetDateTime::now_utc(), Some(&objective)),
+            None
+        );
+    }
+
+    #[test]
+    fn the_target_rule_is_checked_before_the_budget() {
+        // One iteration is allowed and it keeps at the target: target, not budget.
+        let state = generation_with(&[Verdict::Keep], 1);
+        let objective = objective(Some(100.0));
+        assert_eq!(
+            stop_reason(&state, "g1", OffsetDateTime::now_utc(), Some(&objective)),
+            Some(CloseReason::Target)
+        );
+    }
+
+    #[test]
+    fn reaches_follows_the_direction() {
+        use Direction::*;
+        assert!(reaches(2.0, 2.0, Higher));
+        assert!(reaches(3.0, 2.0, Higher));
+        assert!(!reaches(1.9, 2.0, Higher));
+        assert!(reaches(2.0, 2.0, Lower));
+        assert!(reaches(1.0, 2.0, Lower));
+        assert!(!reaches(2.1, 2.0, Lower));
+    }
+
+    #[test]
+    fn the_loop_stops_for_the_first_reason_that_applies() {
+        use LoopStop::*;
+        let open = generation_with(&[], 100);
+        let closed = {
+            let mut state = open.clone();
+            fold::apply(
+                &mut state,
+                &Event::with_generation(
+                    Some("g1".into()),
+                    EventBody::GenerationClosed(GenerationClosed { reason: CloseReason::Human }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            state
+        };
+        // A closed generation, or a lab that never opened one, stops at once.
+        assert_eq!(loop_stop(&closed, 0, 0, None), Some(Closed));
+        assert_eq!(loop_stop(&State::default(), 0, 0, None), Some(Closed));
+        // An open generation goes on.
+        assert_eq!(loop_stop(&open, 0, 0, None), None);
+        // The run limit comes before the refusals.
+        assert_eq!(loop_stop(&open, 3, 3, Some(3)), Some(Runs));
+        assert_eq!(loop_stop(&open, 5, REFUSAL_LIMIT, Some(5)), Some(Runs));
+        assert_eq!(loop_stop(&open, 5, REFUSAL_LIMIT, None), Some(Refusals));
+        // Four refusals in a row are not enough; a run resets the count.
+        assert_eq!(loop_stop(&open, 4, 4, None), None);
+        assert_eq!(loop_stop(&open, 1, 0, None), None);
     }
 }

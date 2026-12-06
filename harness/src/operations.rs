@@ -19,9 +19,10 @@ use crate::git;
 use crate::lab::Lab;
 use crate::measure::{self, BaselineOutcome, Outcome};
 use crate::rules;
-use crate::spec::{Network, Spec};
+use crate::spec::{Network, ObjectiveSpec, Spec};
 use time::OffsetDateTime;
 
+#[derive(Debug)]
 pub struct Opened {
     pub generation: String,
     pub base: String,
@@ -57,6 +58,35 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
     std::fs::copy(spec_path, lab.spec())?;
     git::clone_at(subject, &lab.work(), &spec.generation.base_commit)?;
 
+    // Epoch zero is measured before anything is recorded: a baseline that crashes, is invalid,
+    // or already meets `objective.target` leaves no open generation behind, so the same lab
+    // directory can be opened again with a different target (harness-design.md 7).
+    let measured = match measure::baseline(&spec, &lab.work(), &lab.blobs())? {
+        BaselineOutcome::Measured(measured) => measured,
+        BaselineOutcome::Crash { reason, .. } => {
+            return Err(Error::Runner(format!("baseline crashed: {reason}")));
+        }
+        BaselineOutcome::Invalid { reason, .. } => {
+            return Err(Error::Runner(format!("baseline invalid: {reason}")));
+        }
+    };
+    if let Some(target) = spec.objective.target {
+        let value = measured
+            .metrics
+            .iter()
+            .find(|metric| metric.name == spec.objective.metric)
+            .map(|metric| metric.value);
+        if value.is_some_and(|value| rules::reaches(value, target, spec.objective.direction)) {
+            // Nothing was recorded: undo the clone so the lab is ready for another `init`.
+            std::fs::remove_dir_all(lab.work())?;
+            return Err(Error::Runner(format!(
+                "baseline {} already meets objective.target {}",
+                value.unwrap(),
+                target
+            )));
+        }
+    }
+
     let generation = format!("gen-{}", Uuid::new_v4().simple());
     lab.append(
         &mut state,
@@ -77,8 +107,19 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
             }),
         )?,
     )?;
-
-    measure_baseline(&spec, &lab, &mut state, 0)?;
+    lab.append(
+        &mut state,
+        Event::with_generation(
+            Some(generation.clone()),
+            EventBody::BaselineMeasured(BaselineMeasured {
+                epoch: 0,
+                reps: spec.objective.reps,
+                metrics: measured.metrics,
+                mad: measured.mad,
+                model_state: spec.model_state(),
+            }),
+        )?,
+    )?;
     Ok(Opened {
         generation,
         base: spec.generation.base_commit,
@@ -347,6 +388,106 @@ pub fn propose(
     }
 }
 
+/// The JSON object `harness propose` prints for one run; the loop echoes it in `results`.
+pub fn proposal_json(proposal: &Proposal) -> serde_json::Value {
+    serde_json::json!({
+        "candidate": proposal.candidate,
+        "commit": proposal.commit,
+        "verdict": proposal.verdict,
+        "reason": proposal.reason,
+        "closed": proposal.closed,
+        "prompt": proposal.prompt,
+    })
+}
+
+/// One run of the unattended loop, as the `loop` command reports it.
+#[derive(Debug)]
+pub struct LoopRun {
+    /// The generation the loop watched, when the lab opened one at all.
+    pub generation: Option<String>,
+    pub stopped: rules::LoopStop,
+    pub runs: usize,
+    /// One entry per proposal, in order: the JSON object `propose` prints, or `{"refusal": …}`.
+    pub results: Vec<serde_json::Value>,
+    /// The generation's close reason, from the state after the last run.
+    pub closed: Option<CloseReason>,
+}
+
+/// harness-design.md 8.3 "loop": call `propose` again and again until the generation closes,
+/// the run limit is made, or five proposals in a row are refused. The state on disk decides
+/// after every run — nothing is kept between runs. A failure ends the loop at once.
+pub fn loop_propose(
+    spec_path: &Path,
+    lab_root: &Path,
+    task: &Path,
+    run_limit: Option<usize>,
+    wait_sec: u64,
+) -> Result<LoopRun> {
+    if !task.exists() {
+        return Err(Error::Runner(format!(
+            "task file {} does not exist",
+            task.display()
+        )));
+    }
+    let lab = Lab::new(lab_root);
+    let mut runs = 0;
+    let mut refusals = 0;
+    let mut results = Vec::new();
+    let mut stopped = None;
+    let mut closed = None;
+    let mut generation_id = None;
+    while stopped.is_none() {
+        let state = lab.state()?;
+        let generation = loop_generation(&state);
+        generation_id = generation.map(|generation| generation.id.clone());
+        if let Some(reason) = rules::loop_stop(&state, runs, refusals, run_limit) {
+            closed = generation.and_then(|generation| generation.close_reason);
+            stopped = Some(reason);
+            break;
+        }
+        match propose(spec_path, lab_root, Some(task)) {
+            Ok(proposal) => {
+                results.push(proposal_json(&proposal));
+                runs += 1;
+                refusals = 0;
+            }
+            Err(ProposeError::Refused(message)) => {
+                results.push(serde_json::json!({ "refusal": message }));
+                runs += 1;
+                refusals += 1;
+                // A refusal records nothing, so the state above is still exact: sleep only
+                // when the loop goes on (it never sleeps once it has stopped).
+                if wait_sec > 0 && rules::loop_stop(&state, runs, refusals, run_limit).is_none()
+                {
+                    std::thread::sleep(std::time::Duration::from_secs(wait_sec));
+                }
+            }
+            Err(ProposeError::Other(error)) => return Err(error),
+        }
+    }
+    Ok(LoopRun {
+        generation: generation_id,
+        stopped: stopped.expect("the loop always records a stop"),
+        runs,
+        results,
+        closed,
+    })
+}
+
+/// The generation the loop watches: the open one, else the latest closed one.
+fn loop_generation(state: &State) -> Option<&Generation> {
+    state
+        .current_generation
+        .as_ref()
+        .and_then(|id| state.generations.get(id))
+        .or_else(|| {
+            state
+                .generations
+                .values()
+                .max_by_key(|generation| generation.opened_at.clone())
+        })
+}
+
 /// Undo a run that records nothing: the repository files go back first — the worker's own
 /// exclude rule must not hide its files from the discard — then the edits go. Errors are
 /// printed: the operator needs the original failure, not the cleanup's.
@@ -474,7 +615,7 @@ fn prelude(
     apply_stop_rules: bool,
 ) -> Result<(u32, BaselineStats)> {
     if apply_stop_rules
-        && let Some(reason) = close_if_stopped(lab, state)?
+        && let Some(reason) = close_if_stopped(lab, state, &spec.objective)?
     {
         return Err(Error::Runner(format!(
             "generation closed ({reason:?}); open a new one"
@@ -586,7 +727,7 @@ fn run_candidate(
             }),
         )?,
     )?;
-    let closed = close_if_stopped(lab, state)?;
+    let closed = close_if_stopped(lab, state, &spec.objective)?;
     Ok(Evaluation {
         candidate,
         verdict,
@@ -708,9 +849,13 @@ pub fn close_generation(lab_root: &Path) -> Result<Closed> {
 }
 
 /// Apply the stop rules (harness-design.md 7, 8.3 "close"). Some(reason) once the generation closed.
-fn close_if_stopped(lab: &Lab, state: &mut State) -> Result<Option<CloseReason>> {
+fn close_if_stopped(
+    lab: &Lab,
+    state: &mut State,
+    objective: &ObjectiveSpec,
+) -> Result<Option<CloseReason>> {
     let generation = open_generation(state)?.id.clone();
-    match rules::stop_reason(state, &generation, OffsetDateTime::now_utc()) {
+    match rules::stop_reason(state, &generation, OffsetDateTime::now_utc(), Some(objective)) {
         Some(reason) => {
             close(lab, state, &generation, reason)?;
             Ok(Some(reason))
@@ -900,6 +1045,12 @@ mod tests {
         "if \"%PROPOSER_MODE%\" == \"repair\" del broken\r\n",
         "if \"%PROPOSER_MODE%\" == \"improve\" copy /Y improved.json result.json >nul\r\n",
         "if \"%PROPOSER_MODE%\" == \"regress\" copy /Y regress.json result.json >nul\r\n",
+        // A first edit that breaks the gate at the improved value, a second that repairs it.
+        "if \"%PROPOSER_MODE%\" == \"broken-then-fixed\" (\r\n",
+        "  copy /Y improved.json result.json >nul\r\n",
+        "  findstr /C:\"## Earlier candidates\" \"%PROPOSER_PROMPT_COPY%\" >nul\r\n",
+        "  if errorlevel 1 ( echo x > broken ) else ( del broken )\r\n",
+        ")\r\n",
         "echo halve ms\r\n",
         "exit /b 0\r\n"
     );
@@ -1672,6 +1823,265 @@ mod tests {
         );
         let state = Lab::new(&lab).state().unwrap();
         assert_eq!(state.candidates.len(), 2);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The stub-worker spec with `objective.target` set.
+    fn write_target_spec(path: &Path, base: &str, mode: &str, max_iterations: u32, target: f64) {
+        let mut spec = spec_json(base, max_iterations);
+        spec["objective"]["target"] = target.into();
+        spec["proposer"] = serde_json::json!({
+            "command": ["cmd", "/D", "/Q", "/C", "stub.cmd"],
+            "timeoutSec": 30u64,
+            "env": {
+                "PROPOSER_MODE": mode,
+                "PROPOSER_PROMPT_COPY": path.with_file_name("prompt-copy.txt").display().to_string(),
+            }
+        });
+        write_spec_json(path, spec);
+    }
+
+    /// A baseline that already meets `objective.target` refuses `init` and leaves no open
+    /// generation behind: the same lab opens again with a higher target (harness-design.md 7).
+    #[test]
+    fn init_refuses_a_baseline_that_meets_the_target() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        // The baseline measures 100.0: with `lower`, a target of 100.0 is already met.
+        write_spec_json(&spec_path, {
+            let mut spec = spec_json(&base, 10);
+            spec["objective"]["target"] = 100.0.into();
+            spec
+        });
+        let error = init(&spec_path, &lab, &subject).unwrap_err().to_string();
+        assert!(error.contains("objective.target 100"), "{error}");
+
+        // Nothing was opened, and the work tree the refused init cloned is gone.
+        let state = Lab::new(&lab).state().unwrap();
+        assert!(state.current_generation.is_none());
+        assert!(state.generations.is_empty());
+        assert!(!Lab::new(&lab).work().exists());
+
+        // A target below the baseline opens the generation in the same lab directory.
+        write_spec_json(&spec_path, {
+            let mut spec = spec_json(&base, 10);
+            spec["objective"]["target"] = 50.0.into();
+            spec
+        });
+        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let state = Lab::new(&lab).state().unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
+        assert_eq!(state.generations.len(), 1);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The target rule runs where the other stop rules run: a kept candidate that reaches
+    /// `objective.target` closes the generation as `target` — ahead of the budget — while a
+    /// gate failure never triggers it, whatever its metric (harness-design.md 7).
+    #[test]
+    fn a_kept_candidate_at_the_target_closes_the_generation() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        // Two iterations in the budget; the target sits exactly at the improved value.
+        write_spec_json(&spec_path, {
+            let mut spec = spec_json(&base, 2);
+            spec["objective"]["target"] = 50.0.into();
+            spec
+        });
+        init(&spec_path, &lab, &subject).unwrap();
+
+        // At the target but failing the gate: revise, and the generation stays open.
+        let work = Lab::new(&lab).work();
+        fs::write(work.join("result.json"), improved(50.0)).unwrap();
+        fs::write(work.join("broken"), "").unwrap();
+        git::commit_all(&work, "at the target but broken").unwrap().unwrap();
+        let evaluated = evaluate(&spec_path, &lab, None).unwrap();
+        assert_eq!(evaluated.verdict, Verdict::Revise);
+        assert_eq!(evaluated.closed, None);
+        assert!(Lab::new(&lab).state().unwrap().current_generation.is_some());
+
+        // The gate repaired at the target: the keep closes the generation as `target`, not
+        // `budget`, although the run also used up the last allowed iteration.
+        fs::remove_file(work.join("broken")).unwrap();
+        let repair = git::commit_all(&work, "repair the gate").unwrap().unwrap();
+        let revised = revise(&spec_path, &lab, Some(&repair), None).unwrap();
+        assert_eq!(revised.verdict, Verdict::Keep);
+        assert_eq!(revised.closed, Some(CloseReason::Target));
+        let state = Lab::new(&lab).state().unwrap();
+        assert!(state.current_generation.is_none());
+        // The failed candidate keeps its place in the log; the revision is the frontier.
+        assert_eq!(state.candidates[&evaluated.candidate].status, CandidateStatus::Revise);
+        assert_eq!(state.frontier.as_deref(), Some(revised.candidate.as_str()));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The loop stops for a generation closed before it started, without proposing.
+    #[test]
+    fn loop_stops_for_a_closed_or_missing_generation() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        let task = root.join("task.md");
+        fs::write(&task, "Make it fast.\n").unwrap();
+
+        // A lab that was never initialised counts as closed, with no close reason.
+        let fresh = root.join("fresh-lab");
+        let run = loop_propose(&spec_path, &fresh, &task, None, 0).unwrap();
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Closed, 0));
+        assert!(run.generation.is_none() && run.results.is_empty() && run.closed.is_none());
+
+        let opened = init(&spec_path, &lab, &subject).unwrap();
+        close_generation(&lab).unwrap();
+        let run = loop_propose(&spec_path, &lab, &task, None, 0).unwrap();
+        assert_eq!(run.generation.as_deref(), Some(opened.generation.as_str()));
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Closed, 0));
+        assert!(run.results.is_empty());
+        assert_eq!(run.closed, Some(CloseReason::Human));
+
+        // A task file that does not exist is a failure whose message names the path.
+        let missing = root.join("no-such-task.md");
+        let error = loop_propose(&spec_path, &lab, &missing, None, 0).unwrap_err().to_string();
+        assert!(error.contains(missing.display().to_string().as_str()), "{error}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// One iteration in the budget: the loop makes one run, the keep closes the generation
+    /// as `budget`, and the code is archived (harness-design.md 7, 8.3).
+    #[test]
+    fn loop_closes_the_generation_when_the_budget_runs_out() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        let mut spec: serde_json::Value =
+            serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
+        spec["generation"]["budget"]["maxIterations"] = 1.into();
+        write_spec_json(&spec_path, spec);
+        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let task = root.join("task.md");
+        fs::write(&task, "Make it fast.\n").unwrap();
+
+        let run = loop_propose(&spec_path, &lab, &task, None, 0).unwrap();
+        assert_eq!(run.generation.as_deref(), Some(opened.generation.as_str()));
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Closed, 1));
+        assert_eq!(run.closed, Some(CloseReason::Budget));
+        assert_eq!(run.results.len(), 1);
+        assert_eq!(run.results[0]["verdict"], "keep");
+        assert_eq!(run.results[0]["closed"], "budget");
+        // The generation is closed and its code archived: the work tree is gone.
+        let lab = Lab::new(&lab);
+        assert!(!lab.work().exists());
+        let state = lab.state().unwrap();
+        assert!(state.current_generation.is_none());
+        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Budget));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A gate failure revises, and the loop's next run keeps the revision: the second
+    /// candidate revises the first, and the run limit stops the loop while the generation
+    /// stays open.
+    #[test]
+    fn loop_revises_then_keeps_within_its_run_limit() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "broken-then-fixed", 30);
+        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let task = root.join("task.md");
+        fs::write(&task, "Make it fast.\n").unwrap();
+
+        let run = loop_propose(&spec_path, &lab, &task, Some(2), 0).unwrap();
+        assert_eq!(run.generation.as_deref(), Some(opened.generation.as_str()));
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 2));
+        assert_eq!(run.closed, None);
+        assert_eq!(run.results.len(), 2);
+        assert_eq!(run.results[0]["verdict"], "revise");
+        assert_eq!(run.results[1]["verdict"], "keep");
+        // The kept candidate revises the one before it, and the generation stays open.
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
+        let first = run.results[0]["candidate"].as_str().unwrap();
+        let second = run.results[1]["candidate"].as_str().unwrap();
+        assert_eq!(state.candidates[second].revises.as_deref(), Some(first));
+        assert_eq!(state.candidates[second].parent.as_deref(), Some(first));
+        assert_eq!(state.frontier.as_deref(), Some(second));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Five proposals in a row refused stop the loop with no candidate recorded; a run limit
+    /// below that stops it first.
+    #[test]
+    fn loop_stops_for_repeated_refusals_and_for_the_run_limit() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        let task = root.join("task.md");
+        fs::write(&task, "Make it fast.\n").unwrap();
+
+        write_proposer_spec(&spec_path, &base, "fail", 30);
+        init(&spec_path, &lab, &subject).unwrap();
+
+        // Three runs against a limit of five: the loop stops at the limit, exit status `runs`.
+        let run = loop_propose(&spec_path, &lab, &task, Some(3), 0).unwrap();
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 3));
+        assert_eq!(run.results.len(), 3);
+        assert!(run.results.iter().all(|result| result.get("refusal").is_some()));
+        assert!(Lab::new(&lab).state().unwrap().candidates.is_empty());
+
+        // Without a limit the fifth refusal in a row stops the loop.
+        let run = loop_propose(&spec_path, &lab, &task, None, 0).unwrap();
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Refusals, 5));
+        assert_eq!(run.results.len(), 5);
+        assert!(run.results.iter().all(|result| result.get("refusal").is_some()));
+        let lab = Lab::new(&lab);
+        assert!(lab.state().unwrap().candidates.is_empty());
+        // Nothing was recorded, so the work tree is still clean at the base.
+        assert!(git::is_clean(&lab.work()).unwrap());
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A dirty work tree is a failure of the first proposal: the loop ends at once with the
+    /// error, before any candidate is recorded.
+    #[test]
+    fn loop_fails_at_once_on_a_dirty_work_tree() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        init(&spec_path, &lab, &subject).unwrap();
+        let task = root.join("task.md");
+        fs::write(&task, "Make it fast.\n").unwrap();
+        fs::write(Lab::new(&lab).work().join("stray.txt"), "dirty").unwrap();
+
+        let error = loop_propose(&spec_path, &lab, &task, None, 0).unwrap_err().to_string();
+        assert!(error.contains("uncommitted changes"), "{error}");
+        assert!(Lab::new(&lab).state().unwrap().candidates.is_empty());
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -26,6 +26,7 @@ fn run() -> harness_core::Result<ExitCode> {
         Some("baseline") => baseline(&args[1..]),
         Some("evaluate") => evaluate(&args[1..]),
         Some("propose") => propose(&args[1..]),
+        Some("loop") => loop_command(&args[1..]),
         Some("revise") => revise(&args[1..]),
         Some("promote") => promote(&args[1..]),
         Some("close") => close(&args[1..]),
@@ -38,7 +39,7 @@ fn run() -> harness_core::Result<ExitCode> {
         }
         None => {
             eprintln!(
-                "usage: harness <init|baseline|evaluate|propose|revise|promote|close|status|measure|sandbox> [options]"
+                "usage: harness <init|baseline|evaluate|propose|loop|revise|promote|close|status|measure|sandbox> [options]"
             );
             Ok(ExitCode::from(2))
         }
@@ -104,15 +105,56 @@ fn propose(args: &[String]) -> harness_core::Result<ExitCode> {
             return Ok(ExitCode::from(1));
         }
     };
-    print_json(&serde_json::json!({
-        "candidate": proposal.candidate,
-        "commit": proposal.commit,
-        "verdict": proposal.verdict,
-        "reason": proposal.reason,
-        "closed": proposal.closed,
-        "prompt": proposal.prompt,
-    }))?;
+    print_json(&operations::proposal_json(&proposal))?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// harness-design.md 8.3 "loop": propose until there is a reason to stop. Exactly one JSON
+/// object on stdout at the end; the exit status says how it stopped.
+fn loop_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let spec = flag(args, "--spec")?;
+    let lab = flag(args, "--lab")?;
+    // The task is needed before anything runs, closed generation or not.
+    let task = flag(args, "--task")?;
+    let (runs, wait) =
+        match (optional_count(args, "--runs", 1), optional_count(args, "--wait", 0)) {
+            (Ok(runs), Ok(wait)) => (runs, wait),
+            (Err(message), _) | (_, Err(message)) => {
+                eprintln!("harness: {message}");
+                return Ok(ExitCode::from(2));
+            }
+        };
+    let outcome = match operations::loop_propose(
+        &PathBuf::from(&spec),
+        &PathBuf::from(&lab),
+        &PathBuf::from(&task),
+        runs.map(|count| count as usize),
+        wait.unwrap_or(0),
+    ) {
+        Ok(outcome) => outcome,
+        // A failure is not a stop: the loop ends at once with nothing on stdout.
+        Err(error) => {
+            eprintln!("harness: {error}");
+            return Ok(ExitCode::from(1));
+        }
+    };
+    let stopped = match outcome.stopped {
+        harness::rules::LoopStop::Closed => "closed",
+        harness::rules::LoopStop::Runs => "runs",
+        harness::rules::LoopStop::Refusals => "refusals",
+    };
+    print_json(&serde_json::json!({
+        "generation": outcome.generation,
+        "stopped": stopped,
+        "runs": outcome.runs,
+        "results": outcome.results,
+        "closed": outcome.closed,
+        "status": report::report(&PathBuf::from(lab))?,
+    }))?;
+    Ok(match outcome.stopped {
+        harness::rules::LoopStop::Refusals => ExitCode::from(2),
+        _ => ExitCode::SUCCESS,
+    })
 }
 
 fn revise(args: &[String]) -> harness_core::Result<ExitCode> {
@@ -309,4 +351,22 @@ fn optional_flag(args: &[String], name: &str) -> Option<String> {
 
 fn has(args: &[String], name: &str) -> bool {
     args.iter().any(|arg| arg == name)
+}
+
+/// A whole-number option (`--runs` at least 1, `--wait` at least 0 seconds). A value the
+/// option does not accept is a usage error: the message names the option.
+fn optional_count(
+    args: &[String],
+    name: &str,
+    minimum: u64,
+) -> Result<Option<u64>, String> {
+    match optional_flag(args, name) {
+        Some(value) => match value.parse::<u64>() {
+            Ok(count) if count >= minimum => Ok(Some(count)),
+            _ => Err(format!(
+                "{name} needs a whole number of {minimum} or more"
+            )),
+        },
+        None => Ok(None),
+    }
 }
