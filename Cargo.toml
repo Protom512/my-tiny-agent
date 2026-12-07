@@ -1,5 +1,7 @@
 [workspace]
 members = ["core", "harness", "tui"]
+# Labs of other subjects live under .harness: each is its own workspace root.
+exclude = [".harness"]
 
 
 [profile.release]
