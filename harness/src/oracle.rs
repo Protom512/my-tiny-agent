@@ -56,9 +56,8 @@ pub fn execute(
         return crate::sandbox::run(argv, cwd, extra_env, timeout_sec, limits);
     }
 
-    let (program, args) = argv
-        .split_first()
-        .ok_or_else(|| harness_core::Error::Runner("empty command".into()))?;
+    let (program, args) =
+        argv.split_first().ok_or_else(|| harness_core::Error::Runner("empty command".into()))?;
 
     let mut command = Command::new(program);
     command
@@ -85,14 +84,10 @@ pub fn execute(
     let started = Instant::now();
     let job = Job::create(limits)?;
     let mut child = job.spawn(&mut command)?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| harness_core::Error::Runner("stdout pipe missing".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| harness_core::Error::Runner("stderr pipe missing".into()))?;
+    let stdout =
+        child.stdout.take().ok_or_else(|| harness_core::Error::Runner("stdout pipe missing".into()))?;
+    let stderr =
+        child.stderr.take().ok_or_else(|| harness_core::Error::Runner("stderr pipe missing".into()))?;
     let stdout_reader = thread::spawn(move || read_all(stdout));
     let stderr_reader = thread::spawn(move || read_all(stderr));
 
@@ -111,20 +106,12 @@ pub fn execute(
         thread::sleep(Duration::from_millis(20));
     };
 
-    let stdout = stdout_reader
-        .join()
-        .map_err(|_| harness_core::Error::Runner("stdout reader panicked".into()))??;
-    let stderr = stderr_reader
-        .join()
-        .map_err(|_| harness_core::Error::Runner("stderr reader panicked".into()))??;
+    let stdout =
+        stdout_reader.join().map_err(|_| harness_core::Error::Runner("stdout reader panicked".into()))??;
+    let stderr =
+        stderr_reader.join().map_err(|_| harness_core::Error::Runner("stderr reader panicked".into()))??;
 
-    Ok(RawRun {
-        exit_code,
-        timed_out,
-        stdout,
-        stderr,
-        duration_ms: started.elapsed().as_millis() as u64,
-    })
+    Ok(RawRun { exit_code, timed_out, stdout, stderr, duration_ms: started.elapsed().as_millis() as u64 })
 }
 
 /// One oracle or gate run plus the result file it wrote.
@@ -178,7 +165,8 @@ mod tests {
     #[test]
     fn captures_stdout_and_exit_code() {
         let argv = vec!["cmd".into(), "/C".into(), "echo hello".into()];
-        let run = execute(&argv, Path::new("."), &BTreeMap::new(), Network::Offline, 10, Limits::default()).unwrap();
+        let run = execute(&argv, Path::new("."), &BTreeMap::new(), Network::Offline, 10, Limits::default())
+            .unwrap();
         assert_eq!(run.exit_code, Some(0));
         assert!(!run.timed_out);
         assert_eq!(run.stdout, b"hello\r\n");
@@ -193,12 +181,9 @@ mod tests {
 
     #[test]
     fn kills_on_timeout() {
-        let argv = vec![
-            "cmd".into(),
-            "/C".into(),
-            "ping -n 30 127.0.0.1 > nul".into(),
-        ];
-        let run = execute(&argv, Path::new("."), &BTreeMap::new(), Network::Offline, 1, Limits::default()).unwrap();
+        let argv = vec!["cmd".into(), "/C".into(), "ping -n 30 127.0.0.1 > nul".into()];
+        let run =
+            execute(&argv, Path::new("."), &BTreeMap::new(), Network::Offline, 1, Limits::default()).unwrap();
         assert!(run.timed_out);
         assert_eq!(run.exit_code, None);
     }

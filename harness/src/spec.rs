@@ -166,9 +166,7 @@ impl Spec {
             return Err(Schema("objective.minEffect must be in [0, 1)".into()));
         }
         if !(0.0..1.0).contains(&self.objective.max_relative_spread) {
-            return Err(Schema(
-                "objective.maxRelativeSpread must be in (0, 1)".into(),
-            ));
+            return Err(Schema("objective.maxRelativeSpread must be in (0, 1)".into()));
         }
         if self.oracle.command.is_empty() {
             return Err(Schema("oracle.command is empty".into()));
@@ -184,9 +182,7 @@ impl Spec {
         }
         for path in &self.generation.scope.current {
             if !self.generation.scope.universe.contains(path) {
-                return Err(Schema(format!(
-                    "scope.current {path} is outside scope.universe"
-                )));
+                return Err(Schema(format!("scope.current {path} is outside scope.universe")));
             }
         }
         Ok(())
@@ -208,9 +204,7 @@ impl Spec {
         match self.oracle.model_state {
             ModelStateDefault::Unloaded => ModelState::Unloaded,
             ModelStateDefault::LoadedIdle => ModelState::LoadedIdle,
-            ModelStateDefault::LoadedFixed => ModelState::LoadedFixed {
-                profile: "declared-in-spec".into(),
-            },
+            ModelStateDefault::LoadedFixed => ModelState::LoadedFixed { profile: "declared-in-spec".into() },
         }
     }
 }
@@ -270,10 +264,7 @@ mod tests {
     #[test]
     fn proposer_block_is_optional_and_defaults() {
         assert!(spec().proposer.is_none());
-        assert_eq!(
-            spec().proposer().unwrap_err().to_string(),
-            "schema: spec has no proposer block"
-        );
+        assert_eq!(spec().proposer().unwrap_err().to_string(), "schema: spec has no proposer block");
         let mut value = raw();
         value["proposer"] = serde_json::json!({});
         let spec: Spec = serde_json::from_value(value).unwrap();
@@ -292,17 +283,11 @@ mod tests {
         let mut value = raw();
         value["proposer"] = serde_json::json!({ "command": [] });
         let spec: Spec = serde_json::from_value(value).unwrap();
-        assert_eq!(
-            spec.proposer().unwrap_err().to_string(),
-            "schema: proposer.command is empty"
-        );
+        assert_eq!(spec.proposer().unwrap_err().to_string(), "schema: proposer.command is empty");
         let mut value = raw();
         value["proposer"] = serde_json::json!({ "command": ["worker"], "timeoutSec": 0 });
         let spec: Spec = serde_json::from_value(value).unwrap();
-        assert_eq!(
-            spec.proposer().unwrap_err().to_string(),
-            "schema: proposer.timeoutSec must be positive"
-        );
+        assert_eq!(spec.proposer().unwrap_err().to_string(), "schema: proposer.timeoutSec must be positive");
     }
 
     #[test]

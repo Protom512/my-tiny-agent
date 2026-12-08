@@ -51,9 +51,6 @@ mod tests {
     #[test]
     fn parts_do_not_alias_concatenation() {
         assert_ne!(hash_parts(&[("a", b"bc")]), hash_parts(&[("ab", b"c")]));
-        assert_eq!(
-            hash_parts(&[("spec", b"x")]),
-            hash_parts(&[("spec", b"x")])
-        );
+        assert_eq!(hash_parts(&[("spec", b"x")]), hash_parts(&[("spec", b"x")]));
     }
 }

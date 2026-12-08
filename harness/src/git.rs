@@ -54,20 +54,12 @@ pub fn is_clean(repo: &Path) -> Result<bool> {
 /// Clone `subject` next to the lab, then detach at `commit`. Fails if the destination exists.
 pub fn clone_at(subject: &Path, work: &Path, commit: &str) -> Result<()> {
     if work.exists() {
-        return Err(Error::Runner(format!(
-            "work tree already exists: {}",
-            work.display()
-        )));
+        return Err(Error::Runner(format!("work tree already exists: {}", work.display())));
     }
-    let parent = work
-        .parent()
-        .ok_or_else(|| Error::Runner("work tree has no parent".into()))?;
+    let parent = work.parent().ok_or_else(|| Error::Runner("work tree has no parent".into()))?;
     std::fs::create_dir_all(parent)?;
-    let output = Command::new("git")
-        .args(["clone", "--no-hardlinks", "--quiet"])
-        .arg(subject)
-        .arg(work)
-        .output()?;
+    let output =
+        Command::new("git").args(["clone", "--no-hardlinks", "--quiet"]).arg(subject).arg(work).output()?;
     if !output.status.success() {
         return Err(Error::Runner(format!(
             "git clone failed: {}",
@@ -184,10 +176,7 @@ pub fn snapshot_repo(work: &Path) -> Result<RepoSnapshot> {
         let entry = entry?;
         // Only regular files count; a symlink or a directory is not part of the comparison.
         if entry.file_type()?.is_file() {
-            hooks.push((
-                entry.file_name().to_string_lossy().into_owned(),
-                std::fs::read(entry.path())?,
-            ));
+            hooks.push((entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path())?));
         }
     }
     hooks.sort_by(|a, b| a.0.cmp(&b.0));
@@ -314,10 +303,7 @@ mod tests {
         let committer = run(&work, &["log", "-1", "--format=%cn <%ce>"]).unwrap();
         assert_eq!(author, "harness <harness@localhost>");
         assert_eq!(committer, "harness <harness@localhost>");
-        assert_eq!(
-            run(&work, &["log", "-1", "--format=%s"]).unwrap(),
-            "halve ms"
-        );
+        assert_eq!(run(&work, &["log", "-1", "--format=%s"]).unwrap(), "halve ms");
         assert_ne!(commit, base);
         fs::remove_dir_all(subject).unwrap();
         fs::remove_dir_all(work).unwrap();
@@ -386,14 +372,8 @@ mod tests {
         // The config parses again, and matches what was snapshotted byte for byte.
         let restored = snapshot_repo(&work).unwrap();
         assert_eq!(restored, snapshot);
-        assert_eq!(
-            fs::read_to_string(work.join(".git/info/exclude")).unwrap(),
-            "keep.me\n"
-        );
-        assert_eq!(
-            fs::read_to_string(work.join(".git/hooks/probe.cmd")).unwrap(),
-            "@echo off\r\n"
-        );
+        assert_eq!(fs::read_to_string(work.join(".git/info/exclude")).unwrap(), "keep.me\n");
+        assert_eq!(fs::read_to_string(work.join(".git/hooks/probe.cmd")).unwrap(), "@echo off\r\n");
         assert!(!work.join(".git/hooks/extra.cmd").exists());
         fs::remove_dir_all(subject).unwrap();
         fs::remove_dir_all(work).unwrap();

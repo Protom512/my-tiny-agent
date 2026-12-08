@@ -10,10 +10,9 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
-    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
-    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
-    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-    JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
 };
 use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
 
@@ -61,19 +60,10 @@ impl Job {
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
             | JOB_OBJECT_LIMIT_PROCESS_MEMORY
             | JOB_OBJECT_LIMIT_JOB_MEMORY
-            | if limits.active_processes > 0 {
-                JOB_OBJECT_LIMIT_ACTIVE_PROCESS
-            } else {
-                0
-            }
-            | if limits.cpu_seconds > 0 {
-                JOB_OBJECT_LIMIT_JOB_TIME
-            } else {
-                0
-            };
+            | if limits.active_processes > 0 { JOB_OBJECT_LIMIT_ACTIVE_PROCESS } else { 0 }
+            | if limits.cpu_seconds > 0 { JOB_OBJECT_LIMIT_JOB_TIME } else { 0 };
         info.BasicLimitInformation.ActiveProcessLimit = limits.active_processes;
-        info.BasicLimitInformation.PerJobUserTimeLimit =
-            (limits.cpu_seconds as i64) * 10_000_000;
+        info.BasicLimitInformation.PerJobUserTimeLimit = (limits.cpu_seconds as i64) * 10_000_000;
         info.ProcessMemoryLimit = limits.process_memory_bytes;
         info.JobMemoryLimit = limits.job_memory_bytes;
 
@@ -106,9 +96,7 @@ impl Job {
         let status = unsafe { NtResumeProcess(process) };
         if status < 0 {
             let _ = unsafe { TerminateJobObject(self.handle(), 1) };
-            return Err(std::io::Error::other(format!(
-                "NtResumeProcess failed with status {status:#x}"
-            )));
+            return Err(std::io::Error::other(format!("NtResumeProcess failed with status {status:#x}")));
         }
         Ok(child)
     }
@@ -124,9 +112,7 @@ impl Job {
         let status = unsafe { NtResumeProcess(process) };
         if status < 0 {
             let _ = unsafe { TerminateJobObject(self.handle(), 1) };
-            return Err(std::io::Error::other(format!(
-                "NtResumeProcess failed with status {status:#x}"
-            )));
+            return Err(std::io::Error::other(format!("NtResumeProcess failed with status {status:#x}")));
         }
         Ok(())
     }

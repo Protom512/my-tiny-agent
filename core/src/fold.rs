@@ -3,9 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::event::{Event, EventBody};
-use crate::state::{
-    BaselineEpoch, Candidate, CandidateStatus, Generation, GenerationStatus, Scope, State,
-};
+use crate::state::{BaselineEpoch, Candidate, CandidateStatus, Generation, GenerationStatus, Scope, State};
 
 /// Apply one event. The caller is responsible for appending it to the log only if this succeeds.
 pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> {
@@ -15,15 +13,10 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> {
                 return Err(crate::Error::State("a generation is already open".into()));
             }
             if state.generations.contains_key(&payload.id) {
-                return Err(crate::Error::State(format!(
-                    "generation {} already exists",
-                    payload.id
-                )));
+                return Err(crate::Error::State(format!("generation {} already exists", payload.id)));
             }
             if event.generation.as_deref() != Some(payload.id.as_str()) {
-                return Err(crate::Error::State(
-                    "generationOpened must carry its own id".into(),
-                ));
+                return Err(crate::Error::State("generationOpened must carry its own id".into()));
             }
             state.current_generation = Some(payload.id.clone());
             state.generations.insert(
@@ -63,24 +56,15 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> {
                 return Err(crate::Error::State("baseline reps must be positive".into()));
             }
             if generation.baseline_epochs.iter().any(|e| e.epoch == payload.epoch) {
-                return Err(crate::Error::State(format!(
-                    "baseline epoch {} already exists",
-                    payload.epoch
-                )));
+                return Err(crate::Error::State(format!("baseline epoch {} already exists", payload.epoch)));
             }
             let mut seen = BTreeMap::new();
             for metric in &payload.metrics {
                 if seen.insert(metric.name.clone(), ()).is_some() {
-                    return Err(crate::Error::State(format!(
-                        "duplicate baseline metric {}",
-                        metric.name
-                    )));
+                    return Err(crate::Error::State(format!("duplicate baseline metric {}", metric.name)));
                 }
                 if !payload.mad.contains_key(&metric.name) {
-                    return Err(crate::Error::State(format!(
-                        "baseline metric {} has no MAD",
-                        metric.name
-                    )));
+                    return Err(crate::Error::State(format!("baseline metric {} has no MAD", metric.name)));
                 }
             }
             generation.baseline_epochs.push(BaselineEpoch {
@@ -94,10 +78,7 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> {
         EventBody::CandidateProposed(payload) => {
             let generation = open_generation(state, event)?;
             if state.candidates.contains_key(&payload.id) {
-                return Err(crate::Error::State(format!(
-                    "candidate {} already exists",
-                    payload.id
-                )));
+                return Err(crate::Error::State(format!("candidate {} already exists", payload.id)));
             }
             if payload.commit.is_empty() {
                 return Err(crate::Error::State("candidate commit is empty".into()));
@@ -111,18 +92,14 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> {
                         )));
                     }
                     None => {
-                        return Err(crate::Error::State(format!(
-                            "unknown candidate reference {reference}"
-                        )));
+                        return Err(crate::Error::State(format!("unknown candidate reference {reference}")));
                     }
                 }
             }
-            let seq = state
-                .candidates
-                .values()
-                .filter(|candidate| candidate.generation == generation.id)
-                .count() as u32
-                + 1;
+            let seq =
+                state.candidates.values().filter(|candidate| candidate.generation == generation.id).count()
+                    as u32
+                    + 1;
             state.candidates.insert(
                 payload.id.clone(),
                 Candidate {
@@ -143,11 +120,7 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> {
             open_generation(state, event)?;
             let generation_id = event.generation.clone().expect("checked");
             let generation = state.generations.get(&generation_id).expect("checked");
-            if !generation
-                .baseline_epochs
-                .iter()
-                .any(|e| e.epoch == payload.baseline_epoch)
-            {
+            if !generation.baseline_epochs.iter().any(|e| e.epoch == payload.baseline_epoch) {
                 return Err(crate::Error::State(format!(
                     "unknown baseline epoch {}",
                     payload.baseline_epoch
@@ -170,18 +143,17 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> {
             let generation_id = event.generation.clone().expect("checked");
             let verdict = payload.verdict;
             // harness-design.md 4: a gate failure is revised up to the cap, then it is final.
-            let capped =
-                state.revision_depth(&payload.id) >= generation.budget.revision_cap as usize;
+            let capped = state.revision_depth(&payload.id) >= generation.budget.revision_cap as usize;
             let candidate = candidate_mut(state, &payload.id, &generation_id)?;
-            let unmeasured = matches!(verdict, crate::state::Verdict::Keep
-                | crate::state::Verdict::RejectMetric
-                | crate::state::Verdict::Revise
-                | crate::state::Verdict::RejectGate);
+            let unmeasured = matches!(
+                verdict,
+                crate::state::Verdict::Keep
+                    | crate::state::Verdict::RejectMetric
+                    | crate::state::Verdict::Revise
+                    | crate::state::Verdict::RejectGate
+            );
             if unmeasured && candidate.status != CandidateStatus::Measured {
-                return Err(crate::Error::State(format!(
-                    "candidate {} has not been measured",
-                    payload.id
-                )));
+                return Err(crate::Error::State(format!("candidate {} has not been measured", payload.id)));
             }
             if !unmeasured && candidate.status != CandidateStatus::Proposed {
                 return Err(crate::Error::State(format!(
@@ -219,51 +191,27 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> {
 }
 
 fn open_generation<'a>(state: &'a State, event: &Event) -> crate::Result<&'a Generation> {
-    let id = event
-        .generation
-        .as_deref()
-        .ok_or_else(|| crate::Error::State("event has no generation".into()))?;
+    let id =
+        event.generation.as_deref().ok_or_else(|| crate::Error::State("event has no generation".into()))?;
     if state.current_generation.as_deref() != Some(id) {
-        return Err(crate::Error::State(format!(
-            "generation {id} is not open"
-        )));
+        return Err(crate::Error::State(format!("generation {id} is not open")));
     }
-    state
-        .generations
-        .get(id)
-        .ok_or_else(|| crate::Error::State(format!("unknown generation {id}")))
+    state.generations.get(id).ok_or_else(|| crate::Error::State(format!("unknown generation {id}")))
 }
 
-fn open_generation_mut<'a>(
-    state: &'a mut State,
-    event: &Event,
-) -> crate::Result<&'a mut Generation> {
-    let id = event
-        .generation
-        .clone()
-        .ok_or_else(|| crate::Error::State("event has no generation".into()))?;
+fn open_generation_mut<'a>(state: &'a mut State, event: &Event) -> crate::Result<&'a mut Generation> {
+    let id = event.generation.clone().ok_or_else(|| crate::Error::State("event has no generation".into()))?;
     if state.current_generation.as_deref() != Some(id.as_str()) {
         return Err(crate::Error::State(format!("generation {id} is not open")));
     }
-    state
-        .generations
-        .get_mut(&id)
-        .ok_or_else(|| crate::Error::State(format!("unknown generation {id}")))
+    state.generations.get_mut(&id).ok_or_else(|| crate::Error::State(format!("unknown generation {id}")))
 }
 
-fn candidate_mut<'a>(
-    state: &'a mut State,
-    id: &str,
-    generation: &str,
-) -> crate::Result<&'a mut Candidate> {
-    let candidate = state
-        .candidates
-        .get_mut(id)
-        .ok_or_else(|| crate::Error::State(format!("unknown candidate {id}")))?;
+fn candidate_mut<'a>(state: &'a mut State, id: &str, generation: &str) -> crate::Result<&'a mut Candidate> {
+    let candidate =
+        state.candidates.get_mut(id).ok_or_else(|| crate::Error::State(format!("unknown candidate {id}")))?;
     if candidate.generation != generation {
-        return Err(crate::Error::State(format!(
-            "candidate {id} belongs to another generation"
-        )));
+        return Err(crate::Error::State(format!("candidate {id} belongs to another generation")));
     }
     Ok(candidate)
 }
@@ -271,9 +219,7 @@ fn candidate_mut<'a>(
 fn validate_scope(scope: &Scope) -> crate::Result<()> {
     for path in &scope.current {
         if !scope.universe.contains(path) {
-            return Err(crate::Error::State(format!(
-                "scope path {path} is outside the declared universe"
-            )));
+            return Err(crate::Error::State(format!("scope path {path} is outside the declared universe")));
         }
     }
     Ok(())
@@ -475,10 +421,7 @@ mod tests {
             measure(&mut state, &previous, 50.0);
             assert_eq!(state.revision_depth(&previous), depth);
             let final_failure = depth == 2;
-            assert_eq!(
-                verdict(&mut state, &previous, crate::state::Verdict::Revise).is_err(),
-                final_failure
-            );
+            assert_eq!(verdict(&mut state, &previous, crate::state::Verdict::Revise).is_err(), final_failure);
             assert_eq!(
                 verdict(&mut state, &previous, crate::state::Verdict::RejectGate).is_err(),
                 !final_failure

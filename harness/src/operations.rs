@@ -48,14 +48,13 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
             .values()
             .max_by_key(|generation| generation.opened_at.clone())
             .ok_or_else(|| {
-                Error::Runner(format!(
-                    "{} belongs to no generation; remove it first",
-                    lab.work().display()
-                ))
+                Error::Runner(format!("{} belongs to no generation; remove it first", lab.work().display()))
             })?;
         archive(&lab, &latest.id)?;
     }
-    std::fs::copy(spec_path, lab.spec())?;
+    if spec_path != lab.spec() {
+        std::fs::copy(spec_path, lab.spec())?;
+    }
     git::clone_at(subject, &lab.work(), &spec.generation.base_commit)?;
 
     // Epoch zero is measured before anything is recorded: a baseline that crashes, is invalid,
@@ -96,10 +95,7 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
                 id: generation.clone(),
                 class: spec.generation.class,
                 spec_hash,
-                oracle_hash: hash::hash_parts(&[(
-                    "oracle",
-                    &serde_json::to_vec(&spec.oracle)?,
-                )]),
+                oracle_hash: hash::hash_parts(&[("oracle", &serde_json::to_vec(&spec.oracle)?)]),
                 gate_hash: hash::hash_parts(&[("gate", &serde_json::to_vec(&spec.gate)?)]),
                 base_commit: spec.generation.base_commit.clone(),
                 budget: spec.generation.budget.clone(),
@@ -120,10 +116,7 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
             }),
         )?,
     )?;
-    Ok(Opened {
-        generation,
-        base: spec.generation.base_commit,
-    })
+    Ok(Opened { generation, base: spec.generation.base_commit })
 }
 
 /// Re-measure the baseline at a new epoch. Old verdicts keep their original epoch.
@@ -132,12 +125,7 @@ pub fn baseline(spec_path: &Path, lab_root: &Path) -> Result<u32> {
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
-    let epoch = generation
-        .baseline_epochs
-        .iter()
-        .map(|e| e.epoch)
-        .max()
-        .map_or(0, |e| e + 1);
+    let epoch = generation.baseline_epochs.iter().map(|e| e.epoch).max().map_or(0, |e| e + 1);
     measure_baseline(&spec, &lab, &mut state, epoch)?;
     Ok(epoch)
 }
@@ -164,12 +152,8 @@ fn measure_baseline(spec: &Spec, lab: &Lab, state: &mut State, epoch: u32) -> Re
             )?;
             Ok(())
         }
-        BaselineOutcome::Crash { reason, .. } => Err(Error::Runner(format!(
-            "baseline crashed: {reason}"
-        ))),
-        BaselineOutcome::Invalid { reason, .. } => Err(Error::Runner(format!(
-            "baseline invalid: {reason}"
-        ))),
+        BaselineOutcome::Crash { reason, .. } => Err(Error::Runner(format!("baseline crashed: {reason}"))),
+        BaselineOutcome::Invalid { reason, .. } => Err(Error::Runner(format!("baseline invalid: {reason}"))),
     }
 }
 
@@ -183,20 +167,12 @@ pub struct Evaluation {
 }
 
 /// Measure the given commit, or the current work HEAD when omitted, and record the verdict.
-pub fn evaluate(
-    spec_path: &Path,
-    lab_root: &Path,
-    commit: Option<&str>,
-) -> Result<Evaluation> {
+pub fn evaluate(spec_path: &Path, lab_root: &Path, commit: Option<&str>) -> Result<Evaluation> {
     let (spec, _) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
-    let link = Link {
-        parent: state.frontier.clone(),
-        revises: None,
-        base: generation.base_commit.clone(),
-    };
+    let link = Link { parent: state.frontier.clone(), revises: None, base: generation.base_commit.clone() };
     run_candidate(&spec, &lab, &mut state, commit, link, None, true)
 }
 
@@ -220,15 +196,10 @@ pub fn revise(
             .id
             .clone(),
     };
-    let target = state
-        .candidates
-        .get(&target)
-        .ok_or_else(|| Error::State(format!("unknown candidate {target}")))?;
+    let target =
+        state.candidates.get(&target).ok_or_else(|| Error::State(format!("unknown candidate {target}")))?;
     if target.generation != generation.id {
-        return Err(Error::State(format!(
-            "candidate {} belongs to another generation",
-            target.id
-        )));
+        return Err(Error::State(format!("candidate {} belongs to another generation", target.id)));
     }
     if target.status != CandidateStatus::Revise {
         return Err(Error::Runner(format!(
@@ -293,12 +264,13 @@ pub fn propose(
     })?;
     // The file is read again for every run (harness-design.md 8.3): when it has
     // disappeared by then, that run fails with a message that names the path.
-    let task = match task {
-        Some(path) => Some(std::fs::read(path).map_err(|error| {
-            Error::Runner(format!("cannot read task file {}: {error}", path.display()))
-        })?),
-        None => None,
-    };
+    let task =
+        match task {
+            Some(path) => Some(std::fs::read(path).map_err(|error| {
+                Error::Runner(format!("cannot read task file {}: {error}", path.display()))
+            })?),
+            None => None,
+        };
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
@@ -316,10 +288,7 @@ pub fn propose(
     let worker = lab.worker(&candidate);
     std::fs::create_dir_all(&worker)?;
     let earlier = state.candidates_of(&generation.id);
-    let revises = link
-        .revises
-        .as_deref()
-        .and_then(|id| earlier.iter().copied().find(|other| other.id == id));
+    let revises = link.revises.as_deref().and_then(|id| earlier.iter().copied().find(|other| other.id == id));
     let prompt = crate::worker::prompt(&crate::worker::Projection {
         candidate: &candidate,
         work: &work,
@@ -340,14 +309,9 @@ pub fn propose(
     let proposed = (|| -> std::result::Result<Proposal, ProposeError> {
         std::fs::write(worker.join("stdout.txt"), &run.stdout)?;
         std::fs::write(worker.join("stderr.txt"), &run.stderr)?;
-        if let Some(message) = refusal(
-            &run,
-            proposer.timeout_sec,
-            &work,
-            &parent,
-            &snapshot,
-            &generation.scope.universe,
-        )? {
+        if let Some(message) =
+            refusal(&run, proposer.timeout_sec, &work, &parent, &snapshot, &generation.scope.universe)?
+        {
             return Err(ProposeError::Refused(message));
         }
         let subject = crate::worker::commit_subject(&run.stdout, &candidate);
@@ -357,15 +321,8 @@ pub fn propose(
         // The stop rules do not run here: they applied before the worker, and apply again only
         // after the recording and the measurement — a candidate whose worker finished is never
         // lost to the clock.
-        let evaluation = run_candidate(
-            &spec,
-            &lab,
-            &mut state,
-            Some(&commit),
-            link,
-            Some(candidate.clone()),
-            false,
-        )?;
+        let evaluation =
+            run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false)?;
         Ok(Proposal {
             candidate: evaluation.candidate,
             commit,
@@ -381,9 +338,7 @@ pub fn propose(
             // State on disk is the truth about the recording: a recorded candidate keeps its
             // commit and its place at the frontier; anything else leaves the repository files
             // and the work tree as they were at the parent.
-            let recorded = lab
-                .state()
-                .is_ok_and(|state| state.candidates.contains_key(&candidate));
+            let recorded = lab.state().is_ok_and(|state| state.candidates.contains_key(&candidate));
             if !recorded {
                 clean_up_after_worker(&work, &parent, &snapshot);
             }
@@ -428,10 +383,7 @@ pub fn loop_propose(
     wait_sec: u64,
 ) -> Result<LoopRun> {
     if !task.exists() {
-        return Err(Error::Runner(format!(
-            "task file {} does not exist",
-            task.display()
-        )));
+        return Err(Error::Runner(format!("task file {} does not exist", task.display())));
     }
     let lab = Lab::new(lab_root);
     let mut runs = 0;
@@ -461,8 +413,7 @@ pub fn loop_propose(
                 refusals += 1;
                 // A refusal records nothing, so the state above is still exact: sleep only
                 // when the loop goes on (it never sleeps once it has stopped).
-                if wait_sec > 0 && rules::loop_stop(&state, runs, refusals, run_limit).is_none()
-                {
+                if wait_sec > 0 && rules::loop_stop(&state, runs, refusals, run_limit).is_none() {
                     std::thread::sleep(std::time::Duration::from_secs(wait_sec));
                 }
             }
@@ -484,12 +435,7 @@ fn loop_generation(state: &State) -> Option<&Generation> {
         .current_generation
         .as_ref()
         .and_then(|id| state.generations.get(id))
-        .or_else(|| {
-            state
-                .generations
-                .values()
-                .max_by_key(|generation| generation.opened_at.clone())
-        })
+        .or_else(|| state.generations.values().max_by_key(|generation| generation.opened_at.clone()))
 }
 
 /// Undo a run that records nothing: the repository files go back first — the worker's own
@@ -519,9 +465,7 @@ fn refusal(
         return Ok(Some(format!("worker timed out after {timeout_sec}s")));
     }
     if run.exit_code != Some(0) {
-        let code = run
-            .exit_code
-            .map_or("unknown".to_string(), |code| code.to_string());
+        let code = run.exit_code.map_or("unknown".to_string(), |code| code.to_string());
         return Ok(Some(format!("worker exited with code {code}")));
     }
     // HEAD is where `propose` left it, and the repository's configuration — `.git/config`, the
@@ -537,8 +481,7 @@ fn refusal(
         return Ok(Some("worker left no changes".into()));
     }
     let outside = crate::worker::out_of_scope(&changes, universe);
-    Ok((!outside.is_empty())
-        .then(|| format!("worker edited out of scope: {}", outside.join(", "))))
+    Ok((!outside.is_empty()).then(|| format!("worker edited out of scope: {}", outside.join(", "))))
 }
 
 /// Where a candidate hangs in the DAG (harness-design.md 4) and the commit it must descend from:
@@ -571,10 +514,9 @@ fn only_pending<'a>(pending: &[&'a Candidate]) -> Result<Option<&'a Candidate>> 
     match pending {
         [only] => Ok(Some(only)),
         [] => Ok(None),
-        many => Err(Error::Runner(format!(
-            "{} candidates await a revision; name one with --revises",
-            many.len()
-        ))),
+        many => {
+            Err(Error::Runner(format!("{} candidates await a revision; name one with --revises", many.len())))
+        }
     }
 }
 
@@ -588,21 +530,12 @@ fn proposal_link(state: &State, generation: &Generation) -> Result<Link> {
             base: only.commit.clone(),
         });
     }
-    let frontier = state
-        .frontier
-        .as_deref()
-        .and_then(|id| state.candidates.get(id));
+    let frontier = state.frontier.as_deref().and_then(|id| state.candidates.get(id));
     Ok(match frontier {
-        Some(frontier) if frontier.generation == generation.id => Link {
-            parent: Some(frontier.id.clone()),
-            revises: None,
-            base: frontier.commit.clone(),
-        },
-        _ => Link {
-            parent: None,
-            revises: None,
-            base: generation.base_commit.clone(),
-        },
+        Some(frontier) if frontier.generation == generation.id => {
+            Link { parent: Some(frontier.id.clone()), revises: None, base: frontier.commit.clone() }
+        }
+        _ => Link { parent: None, revises: None, base: generation.base_commit.clone() },
     })
 }
 
@@ -618,12 +551,8 @@ fn prelude(
     spec: &Spec,
     apply_stop_rules: bool,
 ) -> Result<(u32, BaselineStats)> {
-    if apply_stop_rules
-        && let Some(reason) = close_if_stopped(lab, state, &spec.objective)?
-    {
-        return Err(Error::Runner(format!(
-            "generation closed ({reason:?}); open a new one"
-        )));
+    if apply_stop_rules && let Some(reason) = close_if_stopped(lab, state, &spec.objective)? {
+        return Err(Error::Runner(format!("generation closed ({reason:?}); open a new one")));
     }
     let measured = baseline_stats(generation, spec)?;
     if !measured.1.is_valid(Judgment {
@@ -631,9 +560,7 @@ fn prelude(
         min_effect: spec.objective.min_effect,
         max_relative_spread: spec.objective.max_relative_spread,
     }) {
-        return Err(Error::Runner(
-            "oracle is invalid: baseline spread exceeds the limit".into(),
-        ));
+        return Err(Error::Runner("oracle is invalid: baseline spread exceeds the limit".into()));
     }
     Ok(measured)
 }
@@ -659,10 +586,7 @@ fn run_candidate(
     let commit = git::head(&lab.work())?;
     // harness-design.md 8.3: a candidate is made from its parent.
     if !git::is_ancestor(&lab.work(), &link.base, &commit)? {
-        return Err(Error::Runner(format!(
-            "candidate {commit} is not a descendant of {}",
-            link.base
-        )));
+        return Err(Error::Runner(format!("candidate {commit} is not a descendant of {}", link.base)));
     }
 
     let candidate = named.unwrap_or_else(|| format!("cand-{}", Uuid::new_v4().simple()));
@@ -697,8 +621,7 @@ fn run_candidate(
             // harness-design.md 4: a gate failure is revised until the cap, then it is final.
             let verdict = match verdict {
                 Verdict::RejectGate
-                    if state.revision_depth(&candidate)
-                        < generation.budget.revision_cap as usize =>
+                    if state.revision_depth(&candidate) < generation.budget.revision_cap as usize =>
                 {
                     Verdict::Revise
                 }
@@ -725,32 +648,20 @@ fn run_candidate(
         state,
         Event::with_generation(
             Some(generation.id.clone()),
-            EventBody::CandidateVerdict(CandidateVerdict {
-                id: candidate.clone(),
-                verdict,
-            }),
+            EventBody::CandidateVerdict(CandidateVerdict { id: candidate.clone(), verdict }),
         )?,
     )?;
     let closed = close_if_stopped(lab, state, &spec.objective)?;
-    Ok(Evaluation {
-        candidate,
-        verdict,
-        reason,
-        closed,
-    })
+    Ok(Evaluation { candidate, verdict, reason, closed })
 }
 
 /// Promote the current frontier. Tune is automatic; optimize needs an explicit approval.
-pub fn promote(
-    spec_path: &Path,
-    lab_root: &Path,
-    subject: &Path,
-    approve_optimize: bool,
-) -> Result<String> {
+pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimize: bool) -> Result<String> {
     let (spec, _) = Spec::load(spec_path)?;
     if spec.oracle.network == Network::Open {
         return Err(Error::Runner(
-            "open generations do not promote; run the oracle offline or enforced (harness-design.md 8.4)".into(),
+            "open generations do not promote; run the oracle offline or enforced (harness-design.md 8.4)"
+                .into(),
         ));
     }
     let lab = Lab::new(lab_root);
@@ -761,9 +672,7 @@ pub fn promote(
         TransformClass::Tune => {}
         TransformClass::Optimize if approve_optimize => {}
         TransformClass::Optimize => {
-            return Err(Error::Runner(
-                "optimize promotion needs human approval".into(),
-            ));
+            return Err(Error::Runner("optimize promotion needs human approval".into()));
         }
         TransformClass::Explore => {
             return Err(Error::Runner("explore candidates are memo-only".into()));
@@ -798,9 +707,7 @@ pub fn promote(
     match outcome {
         Outcome::Measured(measured) => {
             if measured.result.gate.status != GateStatus::Pass {
-                return Err(Error::Runner(
-                    "promotion gate failed; candidate returned to the lab".into(),
-                ));
+                return Err(Error::Runner("promotion gate failed; candidate returned to the lab".into()));
             }
             let (_, baseline) = baseline_stats(&generation, &spec)?;
             let value = objective_value(&measured.result.metrics, &spec.objective.metric)?;
@@ -853,11 +760,7 @@ pub fn close_generation(lab_root: &Path) -> Result<Closed> {
 }
 
 /// Apply the stop rules (harness-design.md 7, 8.3 "close"). Some(reason) once the generation closed.
-fn close_if_stopped(
-    lab: &Lab,
-    state: &mut State,
-    objective: &ObjectiveSpec,
-) -> Result<Option<CloseReason>> {
+fn close_if_stopped(lab: &Lab, state: &mut State, objective: &ObjectiveSpec) -> Result<Option<CloseReason>> {
     let generation = open_generation(state)?.id.clone();
     match rules::stop_reason(state, &generation, OffsetDateTime::now_utc(), Some(objective)) {
         Some(reason) => {
@@ -914,10 +817,7 @@ fn baseline_stats(generation: &Generation, spec: &Spec) -> Result<(u32, Baseline
         .mad
         .get(&spec.objective.metric)
         .ok_or_else(|| Error::Runner("baseline lacks the objective MAD".into()))?;
-    Ok((
-        epoch.epoch,
-        BaselineStats { median: metric.value, mad },
-    ))
+    Ok((epoch.epoch, BaselineStats { median: metric.value, mad }))
 }
 
 fn objective_value(metrics: &[Metric], name: &str) -> Result<f64> {
@@ -929,21 +829,14 @@ fn objective_value(metrics: &[Metric], name: &str) -> Result<f64> {
 }
 
 fn open_generation(state: &State) -> Result<&Generation> {
-    let id = state
-        .current_generation
-        .as_deref()
-        .ok_or_else(|| Error::State("no generation is open".into()))?;
-    state
-        .generations
-        .get(id)
-        .ok_or_else(|| Error::State(format!("unknown generation {id}")))
+    let id =
+        state.current_generation.as_deref().ok_or_else(|| Error::State("no generation is open".into()))?;
+    state.generations.get(id).ok_or_else(|| Error::State(format!("unknown generation {id}")))
 }
 
 fn require_clean_work(lab: &Lab) -> Result<()> {
     if !git::is_clean(&lab.work())? {
-        return Err(Error::Runner(
-            "work tree has uncommitted changes; commit a candidate first".into(),
-        ));
+        return Err(Error::Runner("work tree has uncommitted changes; commit a candidate first".into()));
     }
     Ok(())
 }
@@ -1034,10 +927,7 @@ mod tests {
         "  echo x > hidden.txt\r\n",
         ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"ansi\" (\r\n",
-        concat!(
-            "  echo \x1b[7m\x1b[0m\r\n",
-            "  echo \x1b[31m halve \x1b[0m ms\x07\r\n",
-        ),
+        concat!("  echo \x1b[7m\x1b[0m\r\n", "  echo \x1b[31m halve \x1b[0m ms\x07\r\n",),
         "  copy /Y improved.json result.json >nul\r\n",
         ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"outside\" (\r\n",
@@ -1244,10 +1134,7 @@ mod tests {
 
         let state = Lab::new(&lab).state().unwrap();
         assert!(state.current_generation.is_none());
-        assert_eq!(
-            state.generations[&opened.generation].close_reason,
-            Some(CloseReason::Budget)
-        );
+        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Budget));
         assert!(Lab::new(&lab).archive(&opened.generation).join("code").exists());
         assert!(!Lab::new(&lab).work().exists());
         let error = evaluate(&spec_path, &lab, None).unwrap_err().to_string();
@@ -1256,19 +1143,14 @@ mod tests {
         // A human ends a generation too.
         let reopened = init(&spec_path, &lab, &subject).unwrap();
         let closed = close_generation(&lab).unwrap();
-        assert_eq!(
-            (closed.generation, closed.reason),
-            (reopened.generation, CloseReason::Human)
-        );
+        assert_eq!((closed.generation, closed.reason), (reopened.generation, CloseReason::Human));
         assert!(closed.archive.join("code").exists());
 
         fs::remove_dir_all(root).unwrap();
     }
 
     fn improved(ms: f64) -> String {
-        format!(
-            r#"{{"schemaVersion":1,"metrics":[{{"name":"ms","value":{ms},"direction":"lower"}}]}}"#
-        )
+        format!(r#"{{"schemaVersion":1,"metrics":[{{"name":"ms","value":{ms},"direction":"lower"}}]}}"#)
     }
 
     /// An improved metric with a failing gate is `revise` (harness-design.md 4): the original plus
@@ -1295,9 +1177,7 @@ mod tests {
         git::run(&work, &["checkout", "--quiet", "--detach", "HEAD~1"]).unwrap();
         fs::write(work.join("result.json"), improved(50.0)).unwrap();
         let stray = git::commit_all(&work, "made from the base").unwrap().unwrap();
-        let error = revise(&spec_path, &lab, Some(&stray), None)
-            .unwrap_err()
-            .to_string();
+        let error = revise(&spec_path, &lab, Some(&stray), None).unwrap_err().to_string();
         assert!(error.contains("is not a descendant of"), "{error}");
         git::run(&work, &["checkout", "--quiet", "--detach", &tip]).unwrap();
 
@@ -1387,7 +1267,10 @@ mod tests {
             git::run(&lab.work(), &["log", "-1", "--format=%an <%ae> | %cn <%ce> | %s"]).unwrap(),
             "harness <harness@localhost> | harness <harness@localhost> | halve ms"
         );
-        assert_eq!(fs::read_to_string(lab.worker(&proposal.candidate).join("stdout.txt")).unwrap(), "halve ms\r\n");
+        assert_eq!(
+            fs::read_to_string(lab.worker(&proposal.candidate).join("stdout.txt")).unwrap(),
+            "halve ms\r\n"
+        );
         let state = lab.state().unwrap();
         let candidate = &state.candidates[&proposal.candidate];
         assert_eq!((candidate.parent.clone(), candidate.revises.clone()), (None, None));
@@ -1409,15 +1292,12 @@ mod tests {
         let second = propose(&spec_path, lab.root(), None).unwrap();
         assert_eq!(second.verdict, Verdict::RejectMetric);
         let prompt = fs::read_to_string(&second.prompt).unwrap();
-        assert!(prompt.ends_with(&format!(
-            "\n## Earlier candidates\n- 1 {} keep ms=50.0\n",
-            proposal.candidate
-        )), "{prompt}");
-        let state = lab.state().unwrap();
-        assert_eq!(
-            state.candidates[&second.candidate].parent.as_deref(),
-            Some(proposal.candidate.as_str())
+        assert!(
+            prompt.ends_with(&format!("\n## Earlier candidates\n- 1 {} keep ms=50.0\n", proposal.candidate)),
+            "{prompt}"
         );
+        let state = lab.state().unwrap();
+        assert_eq!(state.candidates[&second.candidate].parent.as_deref(), Some(proposal.candidate.as_str()));
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -1458,11 +1338,7 @@ mod tests {
             assert!(!lab.work().join("notes.txt").exists(), "{mode}");
             assert!(!lab.work().join("other").exists(), "{mode}");
             // The worker's output is kept for the operator even when nothing is recorded.
-            assert_eq!(
-                fs::read_dir(lab.root().join("worker")).unwrap().count(),
-                index + 1,
-                "{mode}"
-            );
+            assert_eq!(fs::read_dir(lab.root().join("worker")).unwrap().count(), index + 1, "{mode}");
         }
 
         fs::remove_dir_all(root).unwrap();
@@ -1684,10 +1560,7 @@ mod tests {
         let proposal = propose(&spec_path, &lab, None).unwrap();
         assert_eq!(proposal.verdict, Verdict::Keep);
         let lab = Lab::new(&lab);
-        assert_eq!(
-            git::run(&lab.work(), &["log", "-1", "--format=%s"]).unwrap(),
-            "halve ms"
-        );
+        assert_eq!(git::run(&lab.work(), &["log", "-1", "--format=%s"]).unwrap(), "halve ms");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1713,15 +1586,9 @@ mod tests {
         assert!(state.candidates.contains_key(&proposal.candidate));
         assert_eq!(state.frontier.as_deref(), Some(proposal.candidate.as_str()));
         assert_eq!(state.current_generation, None);
-        assert_eq!(
-            state.generations[&opened.generation].close_reason,
-            Some(CloseReason::Budget)
-        );
+        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Budget));
         // The closed generation is archived with the work tree at the candidate's commit.
-        assert_eq!(
-            git::head(&lab.archive(&opened.generation).join("code")).unwrap(),
-            proposal.commit
-        );
+        assert_eq!(git::head(&lab.archive(&opened.generation).join("code")).unwrap(), proposal.commit);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1825,10 +1692,7 @@ mod tests {
 
         write_proposer_spec(&spec_path, &base, "repair", 30);
         let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
-        assert!(
-            error.contains("2 candidates await a revision; name one with --revises"),
-            "{error}"
-        );
+        assert!(error.contains("2 candidates await a revision; name one with --revises"), "{error}");
         let state = Lab::new(&lab).state().unwrap();
         assert_eq!(state.candidates.len(), 2);
 
@@ -1976,8 +1840,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, "improve", 30);
-        let mut spec: serde_json::Value =
-            serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
+        let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
         spec["generation"]["budget"]["maxIterations"] = 1.into();
         write_spec_json(&spec_path, spec);
         let opened = init(&spec_path, &lab, &subject).unwrap();
@@ -2123,9 +1986,7 @@ mod tests {
 
         // The first run keeps its candidate and takes the task file away with it; the second
         // run reads the file again and fails, and the message names the path.
-        let error = loop_propose(&spec_path, &lab, &task, Some(2), 0)
-            .unwrap_err()
-            .to_string();
+        let error = loop_propose(&spec_path, &lab, &task, Some(2), 0).unwrap_err().to_string();
         assert!(error.contains(task.display().to_string().as_str()), "{error}");
         // The failure is recorded nowhere: the first candidate stays the only one.
         assert_eq!(Lab::new(&lab).state().unwrap().candidates.len(), 1);

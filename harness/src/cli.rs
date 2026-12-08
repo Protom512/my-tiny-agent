@@ -1,0 +1,468 @@
+//! The commands of the harness. Four of them carry a person (`setup`, `start`, `run`,
+//! `status`); the rest stay hidden, and every one of them takes the lab as its first
+//! positional argument and reads the spec from the lab.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use crate::measure::{self, Outcome};
+use crate::operations;
+use crate::report;
+use crate::rules::LoopStop;
+use crate::sandbox;
+use crate::spec::Spec;
+use harness_core::{blob::BlobStore, Error};
+
+const USAGE: &str = "usage: harness <command> [options]
+
+commands a person needs:
+  setup
+        make the sandbox user and its offline firewall rule ready
+  start --subject <repo> --request <file> --out <dir> [--agent <agent.json>] [--approve]
+        draft a lab for the request and prove the draft on the subject
+  run <lab> [--runs N] [--wait S] [--task <file>]
+        propose candidates until a stop rule applies
+  status <lab>
+        print the state of the lab as one JSON object
+
+Every lab command takes the lab as its first argument and reads the spec from the lab:
+init, baseline, evaluate, propose, revise, promote, close, measure.
+
+Hidden commands kept for scripts: sandbox <setup|teardown|status|exec>.
+
+A lab holds its spec, its events, and its work. Development follows one generation:
+start opens it, run proposes candidates into it, close archives it.";
+
+#[derive(Default)]
+pub struct Parsed {
+    pub positionals: Vec<String>,
+    values: Vec<(String, String)>,
+    flags: Vec<String>,
+}
+
+impl Parsed {
+    pub fn value(&self, name: &str) -> Option<&str> {
+        self.values.iter().find(|(option, _)| option == name).map(|(_, value)| value.as_str())
+    }
+
+    pub fn given(&self, name: &str) -> bool {
+        self.flags.iter().any(|flag| flag == name)
+    }
+}
+
+pub fn parse_args(args: &[String], values: &[&str], flags: &[&str]) -> Result<Parsed, String> {
+    let mut parsed = Parsed::default();
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg.starts_with("--") {
+            if flags.contains(&arg.as_str()) {
+                parsed.flags.push(arg.clone());
+                index += 1;
+            } else if values.contains(&arg.as_str()) {
+                let value = args.get(index + 1).ok_or_else(|| format!("missing value for {arg}"))?;
+                parsed.values.push((arg.clone(), value.clone()));
+                index += 2;
+            } else {
+                return Err(format!("{arg} is not an option of this command"));
+            }
+        } else {
+            parsed.positionals.push(arg.clone());
+            index += 1;
+        }
+    }
+    Ok(parsed)
+}
+
+fn count(parsed: &Parsed, name: &str, minimum: u64) -> Result<Option<u64>, String> {
+    match parsed.value(name).map(|value| value.parse::<u64>()) {
+        Some(Ok(count)) if count >= minimum => Ok(Some(count)),
+        Some(_) => Err(format!("{name} needs a whole number of {minimum} or more")),
+        None => Ok(None),
+    }
+}
+
+pub(crate) fn usage_error(message: &str) -> ExitCode {
+    eprintln!("harness: {message}");
+    ExitCode::from(2)
+}
+
+fn lab_command(
+    args: &[String],
+    command: &str,
+    values: &[&str],
+    flags: &[&str],
+) -> Result<(Parsed, String), ExitCode> {
+    let parsed = parse_args(args, values, flags).map_err(|message| usage_error(&message))?;
+    let lab = parsed
+        .positionals
+        .first()
+        .cloned()
+        .ok_or_else(|| usage_error(&format!("usage: harness {command} <lab>")))?;
+    Ok((parsed, lab))
+}
+
+fn spec_of(lab: &str) -> PathBuf {
+    Path::new(lab).join("spec.json")
+}
+
+fn task_of(parsed: &Parsed, lab: &str) -> Result<PathBuf, String> {
+    match parsed.value("--task") {
+        Some(task) => Ok(PathBuf::from(task)),
+        None => {
+            let fallback = Path::new(lab).join("task.md");
+            if fallback.is_file() {
+                Ok(fallback)
+            } else {
+                Err("no --task <file> was given and the lab holds no task.md; pass --task or write task.md into the lab".into())
+            }
+        }
+    }
+}
+
+pub fn print_json(value: &impl serde::Serialize) -> harness_core::Result<()> {
+    println!("{}", serde_json::to_string_pretty(value)?);
+    Ok(())
+}
+
+pub fn help_command() -> harness_core::Result<ExitCode> {
+    println!("{USAGE}");
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn usage_command() -> harness_core::Result<ExitCode> {
+    eprintln!("{USAGE}");
+    Ok(ExitCode::from(2))
+}
+
+pub fn setup_command(_args: &[String]) -> harness_core::Result<ExitCode> {
+    sandbox::ensure()?;
+    let state = sandbox::status_json()?;
+    let network = sandbox::network_state();
+    print_json(&serde_json::json!({
+        "user": state["user"], "network": network, "credentialFile": state["credentialFile"],
+        "firewallRule": state["firewallRule"], "elevated": state["elevated"],
+    }))?;
+    eprintln!(
+        "sandbox user {} is ready; outbound traffic is {}",
+        state["user"].as_str().unwrap_or(""),
+        network
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn init_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let usage = "harness init <spec.json> <lab> --subject <repo>";
+    let parsed = match parse_args(args, &["--subject"], &[]) {
+        Ok(parsed) => parsed,
+        Err(message) => return Ok(usage_error(&message)),
+    };
+    let (spec, lab) = match (parsed.positionals.first(), parsed.positionals.get(1)) {
+        (Some(spec), Some(lab)) => (spec.clone(), lab.clone()),
+        _ => return Ok(usage_error(usage)),
+    };
+    let subject = match parsed.value("--subject") {
+        Some(subject) => subject.to_string(),
+        None => return Ok(usage_error(usage)),
+    };
+    let opened = operations::init(Path::new(&spec), Path::new(&lab), Path::new(&subject))?;
+    print_json(&serde_json::json!({
+        "generation": opened.generation,
+        "base": opened.base,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn baseline_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let (_parsed, lab) = match lab_command(args, "baseline", &[], &[]) {
+        Ok(both) => both,
+        Err(code) => return Ok(code),
+    };
+    let epoch = operations::baseline(&spec_of(&lab), Path::new(&lab))?;
+    print_json(&serde_json::json!({ "epoch": epoch }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn evaluate_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let (parsed, lab) = match lab_command(args, "evaluate", &["--commit"], &[]) {
+        Ok(both) => both,
+        Err(code) => return Ok(code),
+    };
+    let commit = parsed.value("--commit").map(str::to_string).or_else(|| parsed.positionals.get(1).cloned());
+    let evaluation = operations::evaluate(&spec_of(&lab), Path::new(&lab), commit.as_deref())?;
+    print_json(&evaluation_json(&evaluation))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn propose_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let (parsed, lab) = match lab_command(args, "propose", &["--task"], &[]) {
+        Ok(both) => both,
+        Err(code) => return Ok(code),
+    };
+    let task = parsed.value("--task").map(PathBuf::from);
+    let proposal = match operations::propose(&spec_of(&lab), Path::new(&lab), task.as_deref()) {
+        Ok(proposal) => proposal,
+        Err(error) => {
+            eprintln!("harness: {error}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    print_json(&operations::proposal_json(&proposal))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// harness-design.md 8.3 "loop": propose until there is a reason to stop. Exactly one JSON
+/// object on stdout at the end; the exit status says how it stopped.
+pub fn run_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let (parsed, lab) = match lab_command(args, "run", &["--runs", "--wait", "--task"], &[]) {
+        Ok(both) => both,
+        Err(code) => return Ok(code),
+    };
+    let (runs, wait) = match (count(&parsed, "--runs", 1), count(&parsed, "--wait", 0)) {
+        (Ok(runs), Ok(wait)) => (runs, wait),
+        (Err(message), _) | (_, Err(message)) => return Ok(usage_error(&message)),
+    };
+    let task = match task_of(&parsed, &lab) {
+        Ok(task) => task,
+        Err(message) => {
+            eprintln!("harness: {message}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let outcome = match operations::loop_propose(
+        &spec_of(&lab),
+        Path::new(&lab),
+        &task,
+        runs.map(|count| count as usize),
+        wait.unwrap_or(0),
+    ) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            eprintln!("harness: {error}");
+            return Ok(ExitCode::FAILURE);
+        }
+    };
+    let stopped = match outcome.stopped {
+        LoopStop::Closed => "closed",
+        LoopStop::Runs => "runs",
+        LoopStop::Refusals => "refusals",
+    };
+    print_json(&serde_json::json!({
+        "generation": outcome.generation, "stopped": stopped, "runs": outcome.runs,
+        "results": outcome.results, "closed": outcome.closed, "status": report::report(Path::new(&lab))?,
+    }))?;
+    Ok(match outcome.stopped {
+        LoopStop::Refusals => ExitCode::from(2),
+        _ => ExitCode::SUCCESS,
+    })
+}
+
+pub fn revise_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let (parsed, lab) = match lab_command(args, "revise", &["--commit", "--revises"], &[]) {
+        Ok(both) => both,
+        Err(code) => return Ok(code),
+    };
+    let commit = parsed.value("--commit").map(str::to_string);
+    let revises = parsed.value("--revises").map(str::to_string);
+    let evaluation =
+        operations::revise(&spec_of(&lab), Path::new(&lab), commit.as_deref(), revises.as_deref())?;
+    print_json(&evaluation_json(&evaluation))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn promote_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let (parsed, lab) = match lab_command(args, "promote", &["--subject"], &["--approve"]) {
+        Ok(both) => both,
+        Err(code) => return Ok(code),
+    };
+    let subject = match parsed.value("--subject") {
+        Some(subject) => subject.to_string(),
+        None => return Ok(usage_error("harness promote <lab> --subject <repo> [--approve]")),
+    };
+    let commit =
+        operations::promote(&spec_of(&lab), Path::new(&lab), Path::new(&subject), parsed.given("--approve"))?;
+    print_json(&serde_json::json!({ "subjectCommit": commit }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn close_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let (_parsed, lab) = match lab_command(args, "close", &[], &[]) {
+        Ok(both) => both,
+        Err(code) => return Ok(code),
+    };
+    let closed = operations::close_generation(Path::new(&lab))?;
+    print_json(&serde_json::json!({
+        "generation": closed.generation,
+        "reason": closed.reason,
+        "archive": closed.archive,
+    }))?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn status_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let (_parsed, lab) = match lab_command(args, "status", &[], &[]) {
+        Ok(both) => both,
+        Err(code) => return Ok(code),
+    };
+    print_json(&report::report(Path::new(&lab))?)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub fn measure_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    let (parsed, lab) = match lab_command(args, "measure", &["--work"], &[]) {
+        Ok(both) => both,
+        Err(code) => return Ok(code),
+    };
+    let work = match parsed.value("--work") {
+        Some(work) => work.to_string(),
+        None => return Ok(usage_error("harness measure <lab> --work <dir>")),
+    };
+
+    let (spec, spec_hash) = Spec::load(&spec_of(&lab))?;
+    let blobs = BlobStore::new(Path::new(&lab).join("blobs"));
+
+    let envelope = match measure::measure(&spec, Path::new(&work), &blobs)? {
+        Outcome::Measured(measurement) => serde_json::json!({
+            "outcome": "measured", "specHash": spec_hash,
+            "metrics": measurement.result.metrics, "gate": measurement.result.gate,
+            "timing": measurement.result.timing, "evidence": evidence_json(&measurement.evidence),
+        }),
+        Outcome::Crash { reason, evidence } => serde_json::json!({
+            "outcome": "crash", "specHash": spec_hash, "reason": reason, "evidence": evidence_json(&evidence),
+        }),
+        Outcome::Invalid { reason, evidence } => serde_json::json!({
+            "outcome": "invalid", "specHash": spec_hash, "reason": reason, "evidence": evidence_json(&evidence),
+        }),
+    };
+
+    print_json(&envelope)?;
+    Ok(match envelope["outcome"].as_str() {
+        Some("measured") => ExitCode::SUCCESS,
+        Some("crash") => ExitCode::from(3),
+        _ => ExitCode::from(4),
+    })
+}
+
+pub fn sandbox_command(args: &[String]) -> harness_core::Result<ExitCode> {
+    match args.first().map(String::as_str) {
+        Some("setup") => sandbox::setup_cli(&args[1..])?,
+        Some("teardown") => sandbox::teardown_cli(&args[1..])?,
+        Some("status") => print_json(&sandbox::status_json()?)?,
+        Some("exec") => {
+            let mut rest = args[1..].to_vec();
+            let mut argv: Vec<String> = Vec::new();
+            if let Some(position) = rest.iter().position(|arg| arg == "--") {
+                argv = rest.split_off(position + 1);
+                rest.truncate(position);
+            }
+            let mut work = None;
+            let mut timeout_sec = 30u64;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--work" => {
+                        work = Some(PathBuf::from(flag_option(&rest, &mut index)?));
+                    }
+                    "--timeout" => {
+                        timeout_sec = flag_option(&rest, &mut index)?.parse().map_err(|_| {
+                            Error::Runner("--timeout needs a number of seconds".into())
+                        })?;
+                    }
+                    other => {
+                        return Err(Error::Runner(format!(
+                            "unknown sandbox exec option {other}"
+                        )));
+                    }
+                }
+            }
+            let work =
+                work.ok_or_else(|| Error::Runner("sandbox exec needs --work <dir>".into()))?;
+            if argv.is_empty() {
+                return Err(Error::Runner("sandbox exec needs `-- <argv>`".into()));
+            }
+            let run = sandbox::exec(&work, &argv, timeout_sec)?;
+            print_json(&serde_json::json!({
+                "exitCode": run.exit_code,
+                "timedOut": run.timed_out,
+                "durationMs": run.duration_ms,
+                "stdout": String::from_utf8_lossy(&run.stdout),
+                "stderr": String::from_utf8_lossy(&run.stderr),
+            }))?;
+        }
+        _ => {
+            eprintln!("usage: harness sandbox <setup|teardown|status|exec>");
+            return Ok(ExitCode::from(2));
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn flag_option(args: &[String], index: &mut usize) -> harness_core::Result<String> {
+    let name = &args[*index];
+    *index += 1;
+    let value = args.get(*index).cloned().ok_or_else(|| Error::Runner(format!("missing value for {name}")));
+    *index += 1;
+    value
+}
+
+fn evaluation_json(evaluation: &operations::Evaluation) -> serde_json::Value {
+    serde_json::json!({
+        "candidate": evaluation.candidate,
+        "verdict": evaluation.verdict,
+        "reason": evaluation.reason,
+        "closed": evaluation.closed,
+    })
+}
+
+fn evidence_json(evidence: &measure::Evidence) -> serde_json::Value {
+    serde_json::json!({
+        "oracleStdout": evidence.oracle_stdout,
+        "oracleStderr": evidence.oracle_stderr,
+        "gateStdout": evidence.gate_stdout,
+        "gateStderr": evidence.gate_stderr,
+        "durationMs": evidence.duration_ms,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|arg| arg.to_string()).collect()
+    }
+
+    /// `--runs` or `--wait` given without a value is a usage error naming the option
+    /// (exit 2), not a missing option.
+    #[test]
+    fn loop_usage_error_for_an_option_without_a_value() {
+        for (option, minimum) in [("--runs", 1u64), ("--wait", 0)] {
+            let message = match parse_args(&args(&[option]), &["--runs", "--wait", "--task"], &[]) {
+                Ok(_) => panic!("{option} without a value must not parse"),
+                Err(message) => message,
+            };
+            assert!(message.contains(option), "{message}");
+        }
+
+        // At the command the loop stops at once with exit 2, nothing on stdout.
+        for option in ["--runs", "--wait"] {
+            let code = run_command(&args(&["lab", "--task", "t.md", option])).unwrap();
+            assert_eq!(code, ExitCode::from(2));
+        }
+    }
+
+    /// The options are checked before `--task`: an invalid value is a usage error even when
+    /// `--task` is missing too, and a missing `--task` alone is still a failure naming it.
+    #[test]
+    fn loop_checks_its_options_before_the_task() {
+        // `--runs 0` without `--task`: the wrong value is the usage error.
+        let code = run_command(&args(&["lab", "--runs", "0"])).unwrap();
+        assert_eq!(code, ExitCode::from(2));
+
+        // Without `--task` but with the options accepted: a failure naming `--task`.
+        let parsed =
+            parse_args(&args(&["a-lab-that-does-not-exist"]), &["--runs", "--wait", "--task"], &[]).unwrap();
+        let message = task_of(&parsed, "a-lab-that-does-not-exist").unwrap_err();
+        assert!(message.contains("--task"), "{message}");
+    }
+}

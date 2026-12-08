@@ -87,12 +87,7 @@ fn report_of_with(
         .current_generation
         .as_ref()
         .and_then(|id| state.generations.get(id))
-        .or_else(|| {
-            state
-                .generations
-                .values()
-                .max_by_key(|generation| generation.opened_at.clone())
-        })
+        .or_else(|| state.generations.values().max_by_key(|generation| generation.opened_at.clone()))
         .cloned();
     let stop_reason = generation
         .as_ref()
@@ -100,11 +95,7 @@ fn report_of_with(
         .and_then(|generation| rules::stop_reason(state, &generation.id, now, objective))
         .map(|reason| format!("{reason:?}"));
     let generation = generation.map(|generation| generation_report(state, &generation, now));
-    Report {
-        generation,
-        stop_reason,
-        state: state.clone(),
-    }
+    Report { generation, stop_reason, state: state.clone() }
 }
 
 fn generation_report(
@@ -112,11 +103,7 @@ fn generation_report(
     generation: &Generation,
     now: OffsetDateTime,
 ) -> GenerationReport {
-    let candidates: Vec<Candidate> = state
-        .candidates_of(&generation.id)
-        .into_iter()
-        .cloned()
-        .collect();
+    let candidates: Vec<Candidate> = state.candidates_of(&generation.id).into_iter().cloned().collect();
     let frontier = state
         .frontier
         .as_ref()
@@ -138,10 +125,7 @@ fn generation_report(
         close_reason: generation.close_reason.map(|reason| format!("{reason:?}")),
         frontier,
         budget: BudgetReport {
-            iterations: UsedMax {
-                used: iterations as u64,
-                max: budget.max_iterations as u64,
-            },
+            iterations: UsedMax { used: iterations as u64, max: budget.max_iterations as u64 },
             seconds: UsedMax { used: seconds, max: budget.max_seconds },
             revision_cap: budget.revision_cap,
             tokens: UsedMax { used: 0, max: budget.max_tokens },
@@ -229,8 +213,7 @@ mod tests {
         assert_eq!((generation.budget.iterations.used, generation.budget.iterations.max), (4, 5));
         assert_eq!(generation.frontier.unwrap().commit, "commit-1");
         assert_eq!(generation.candidates.len(), 4);
-        let awaiting: Vec<String> =
-            generation.awaiting_revision.iter().map(|c| c.id.clone()).collect();
+        let awaiting: Vec<String> = generation.awaiting_revision.iter().map(|c| c.id.clone()).collect();
         // c2 was revised by c3 and no longer waits; c4 waits unrevised. The candidates list
         // still shows both, the status of each unchanged.
         assert_eq!(awaiting, ["c4"]);

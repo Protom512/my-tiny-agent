@@ -14,24 +14,18 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{
-    CloseHandle, LocalFree, WAIT_OBJECT_0, HANDLE,
-};
+use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::NetworkManagement::NetManagement::{
     NetUserAdd, NetUserDel, NetUserSetInfo, USER_INFO_1, USER_INFO_1003,
 };
-use windows_sys::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB,
-};
 use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPT_INTEGER_BLOB};
 use windows_sys::Win32::Security::{
-    GetTokenInformation, LookupAccountNameW, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY,
-    TokenElevation,
+    GetTokenInformation, LookupAccountNameW, TokenElevation, SID_NAME_USE, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateProcessWithLogonW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE,
-    PROCESS_INFORMATION,
+    CreateProcessWithLogonW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, INFINITE, PROCESS_INFORMATION,
     STARTUPINFOW,
 };
 use windows_sys::Win32::UI::Shell::{
@@ -90,6 +84,33 @@ pub fn setup_cli(rest: &[String]) -> Result<()> {
         print_report(&report);
         std::process::exit(code);
     }
+}
+
+pub fn ensure() -> Result<()> {
+    if ready() {
+        return Ok(());
+    }
+    if is_elevated() {
+        return setup_elevated();
+    }
+    let (code, report) = elevate(&["sandbox", "setup"])?;
+    print_report(&report);
+    if code != 0 {
+        return Err(Error::Runner("sandbox setup failed".into()));
+    }
+    Ok(())
+}
+fn ready() -> bool {
+    match status_json() {
+        Ok(state) => {
+            state["credentialFile"].as_bool().unwrap_or(false)
+                && state["firewallRule"]["present"].as_bool().unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+pub fn network_state() -> &'static str {
+    if ready() { "enforced" } else { "unavailable" }
 }
 
 /// `harness sandbox teardown`: remove the firewall rule, the user, and the credential file.
@@ -166,14 +187,7 @@ pub fn exec(work: &Path, argv: &[String], timeout_sec: u64) -> Result<RawRun> {
     let profile = profile_dir()?;
     let env = environment_map(&profile, &BTreeMap::new());
     let block = environment_block(&env);
-    let spawned = spawn_as_user(
-        &password,
-        argv,
-        work,
-        &block,
-        timeout_sec,
-        Limits::default(),
-    )?;
+    let spawned = spawn_as_user(&password, argv, work, &block, timeout_sec, Limits::default())?;
     Ok(RawRun {
         exit_code: spawned.exit_code,
         timed_out: spawned.timed_out,
@@ -211,9 +225,9 @@ pub fn run(
         }
     }
     // The work tree is <lab>/work, so its parent is the lab root the worker may read.
-    let lab_root = cwd.parent().ok_or_else(|| {
-        Error::Runner(format!("work tree {} has no parent lab", cwd.display()))
-    })?;
+    let lab_root = cwd
+        .parent()
+        .ok_or_else(|| Error::Runner(format!("work tree {} has no parent lab", cwd.display())))?;
     grant_acls(lab_root, cwd)?;
     let profile = profile_dir()?;
     let env = environment_map(&profile, extra_env);
@@ -254,14 +268,7 @@ fn setup_elevated() -> Result<()> {
 fn run_powershell(script: &str) -> (i32, String) {
     use std::os::windows::process::CommandExt;
     let output = std::process::Command::new("powershell")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     match output {
@@ -306,18 +313,14 @@ fn rule_exists() -> Result<bool> {
     match code {
         0 => Ok(true),
         1 => Ok(false),
-        _ => Err(Error::Runner(format!(
-            "could not query the firewall rule: {output}"
-        ))),
+        _ => Err(Error::Runner(format!("could not query the firewall rule: {output}"))),
     }
 }
 
 /// Create the sandbox user or refresh its password if it already exists.
 fn ensure_user(password_wide: &[u16]) -> Result<()> {
     let name = to_wide(SANDBOX_USER);
-    let info = USER_INFO_1003 {
-        usri1003_password: password_wide.as_ptr() as *mut u16,
-    };
+    let info = USER_INFO_1003 { usri1003_password: password_wide.as_ptr() as *mut u16 };
     let rc = unsafe {
         NetUserSetInfo(
             std::ptr::null(),
@@ -331,9 +334,7 @@ fn ensure_user(password_wide: &[u16]) -> Result<()> {
         return Ok(());
     }
     if rc != NERR_USER_NOT_FOUND {
-        return Err(Error::Runner(format!(
-            "NetUserSetInfo failed with NERR {rc}"
-        )));
+        return Err(Error::Runner(format!("NetUserSetInfo failed with NERR {rc}")));
     }
     let info = USER_INFO_1 {
         usri1_name: name.as_ptr() as *mut u16,
@@ -373,9 +374,7 @@ fn sid_string(name: &str) -> Result<String> {
         )
     };
     if sid_size == 0 {
-        return Err(Error::Runner(format!(
-            "local user {name} does not exist (LookupAccountNameW failed)"
-        )));
+        return Err(Error::Runner(format!("local user {name} does not exist (LookupAccountNameW failed)")));
     }
     let mut sid = vec![0u8; sid_size as usize];
     let ok = unsafe {
@@ -393,8 +392,7 @@ fn sid_string(name: &str) -> Result<String> {
         return Err(std::io::Error::last_os_error().into());
     }
     let mut string_ptr: *mut u16 = std::ptr::null_mut();
-    let converted =
-        unsafe { ConvertSidToStringSidW(sid.as_ptr() as *mut std::ffi::c_void, &mut string_ptr) };
+    let converted = unsafe { ConvertSidToStringSidW(sid.as_ptr() as *mut std::ffi::c_void, &mut string_ptr) };
     if converted == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -546,11 +544,8 @@ fn cmd_redirect_command_line(argv: &[String], stdout: &Path, stderr: &Path) -> S
 }
 
 fn quote_arg(arg: &str) -> String {
-    let needs_quotes = arg
-        .is_empty()
-        || arg
-            .chars()
-            .any(|c| matches!(c, ' ' | '\t' | '"' | '&' | '|' | '<' | '>' | '^'));
+    let needs_quotes =
+        arg.is_empty() || arg.chars().any(|c| matches!(c, ' ' | '\t' | '"' | '&' | '|' | '<' | '>' | '^'));
     if !needs_quotes {
         return arg.to_string();
     }
@@ -589,7 +584,9 @@ fn icacls_grant(path: &Path, permission: &str) -> Result<()> {
         .args(["/grant", &grant, "/T", "/C", "/Q"])
         .output()
         .map_err(|error| {
-            Error::Runner(format!("icacls could not be started ({error}); enforced network needs icacls on PATH"))
+            Error::Runner(format!(
+                "icacls could not be started ({error}); enforced network needs icacls on PATH"
+            ))
         })?;
     if !output.status.success() {
         return Err(Error::Runner(format!(
@@ -641,9 +638,7 @@ fn environment_map(profile: &Path, extra_env: &BTreeMap<String, String>) -> BTre
     let temp = local.join("Temp");
     env.insert("TEMP".into(), temp.to_string_lossy().into_owned());
     env.insert("TMP".into(), temp.to_string_lossy().into_owned());
-    for name in [
-        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy",
-    ] {
+    for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
         env.insert(name.into(), "http://127.0.0.1:9".into());
     }
     env.insert("NO_PROXY".into(), String::new());
@@ -669,11 +664,9 @@ fn environment_block(env: &BTreeMap<String, String>) -> Vec<u16> {
 // ---------------------------------------------------------------------------
 
 fn cred_path() -> Result<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| Error::Runner("LOCALAPPDATA is not set".into()))?;
-    Ok(PathBuf::from(base)
-        .join("tiny-agent-harness")
-        .join("sandbox.json"))
+    let base =
+        std::env::var_os("LOCALAPPDATA").ok_or_else(|| Error::Runner("LOCALAPPDATA is not set".into()))?;
+    Ok(PathBuf::from(base).join("tiny-agent-harness").join("sandbox.json"))
 }
 
 fn load_credential() -> Result<Credential> {
@@ -729,10 +722,7 @@ fn protect_to_hex(secret: &str) -> Result<String> {
         cbData: ((secret_wide.len() - 1) * 2) as u32,
         pbData: secret_wide.as_ptr() as *mut u8,
     };
-    let mut output = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: std::ptr::null_mut(),
-    };
+    let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
     let ok = unsafe {
         CryptProtectData(
             &mut input,
@@ -747,22 +737,15 @@ fn protect_to_hex(secret: &str) -> Result<String> {
     if ok == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let bytes =
-        unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
+    let bytes = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) }.to_vec();
     unsafe { LocalFree(output.pbData as _) };
     Ok(hex_encode(&bytes))
 }
 
 fn unprotect_from_hex(hex: &str) -> Result<String> {
     let bytes = hex_decode(hex)?;
-    let mut input = CRYPT_INTEGER_BLOB {
-        cbData: bytes.len() as u32,
-        pbData: bytes.as_ptr() as *mut u8,
-    };
-    let mut output = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: std::ptr::null_mut(),
-    };
+    let mut input = CRYPT_INTEGER_BLOB { cbData: bytes.len() as u32, pbData: bytes.as_ptr() as *mut u8 };
+    let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
     let ok = unsafe {
         CryptUnprotectData(
             &mut input,
@@ -777,10 +760,9 @@ fn unprotect_from_hex(hex: &str) -> Result<String> {
     if ok == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    let mut wide = unsafe {
-        std::slice::from_raw_parts(output.pbData as *const u16, output.cbData as usize / 2)
-    }
-    .to_vec();
+    let mut wide =
+        unsafe { std::slice::from_raw_parts(output.pbData as *const u16, output.cbData as usize / 2) }
+            .to_vec();
     unsafe { LocalFree(output.pbData as _) };
     while wide.last() == Some(&0) {
         wide.pop();
@@ -822,16 +804,10 @@ fn elevate(args: &[&str]) -> Result<(i32, String)> {
         .map_err(|error| Error::Runner(format!("could not resolve the current executable ({error})")))?;
     // The elevated child runs in its own console that closes on exit, so its
     // stdout is lost. Have it write the outcome to a temp file instead.
-    let result_log = std::env::temp_dir().join(format!(
-        "tiny-agent-sandbox-result-{}.txt",
-        std::process::id()
-    ));
+    let result_log =
+        std::env::temp_dir().join(format!("tiny-agent-sandbox-result-{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&result_log);
-    let parameters = format!(
-        "{} --result-log \"{}\"",
-        args.join(" "),
-        result_log.display()
-    );
+    let parameters = format!("{} --result-log \"{}\"", args.join(" "), result_log.display());
     let exe_wide = to_wide(&exe.to_string_lossy());
     let verb = to_wide("runas");
     let parameters_wide = to_wide(&parameters);
@@ -847,9 +823,7 @@ fn elevate(args: &[&str]) -> Result<(i32, String)> {
         return Err(std::io::Error::last_os_error().into());
     }
     if info.hProcess.is_null() {
-        return Err(Error::Runner(
-            "elevation was cancelled or no process handle was returned".into(),
-        ));
+        return Err(Error::Runner("elevation was cancelled or no process handle was returned".into()));
     }
     unsafe { WaitForSingleObject(info.hProcess, INFINITE) };
     let mut code = 0u32;
@@ -926,16 +900,9 @@ mod tests {
 
     #[test]
     fn cmd_redirect_wrapper_quotes_arguments_with_spaces() {
-        let argv = vec![
-            "cmd".to_string(),
-            "/C".to_string(),
-            "echo hello world".to_string(),
-        ];
-        let line = cmd_redirect_command_line(
-            &argv,
-            Path::new("C:\\work\\out.txt"),
-            Path::new("C:\\work\\err.txt"),
-        );
+        let argv = vec!["cmd".to_string(), "/C".to_string(), "echo hello world".to_string()];
+        let line =
+            cmd_redirect_command_line(&argv, Path::new("C:\\work\\out.txt"), Path::new("C:\\work\\err.txt"));
         assert_eq!(
             line,
             "cmd.exe /D /Q /C call cmd /C \"echo hello world\" > \"C:\\work\\out.txt\" 2> \"C:\\work\\err.txt\""

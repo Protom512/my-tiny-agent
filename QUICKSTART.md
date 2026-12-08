@@ -1,0 +1,32 @@
+# QUICKSTART
+
+The harness drafts, proves, runs, and reports on optimization labs. Four commands
+carry a person: `setup`, `start`, `run`, and `status`. Every lab command takes the
+lab as its first positional argument and reads the spec from the lab, so there is
+no `--spec` and no `--lab` to remember.
+
+Prepare the sandbox user and its offline firewall rule once, as administrator:
+
+```sh
+harness setup
+```
+
+Draft a lab for your request and prove the draft on your repository. The drafting
+agent writes `spec.json` and `task.md` into the output directory, the harness
+measures the base, and the gate must pass on the base and refuse a mutant. Pass
+`--approve` to open the generation as soon as the proof holds:
+
+```sh
+harness start --subject subject --request request.txt --out lab --approve
+```
+
+Run the loop: the harness proposes candidates with the worker agent, measures each
+one, and stops on a stop rule. Watch the state of the lab at any time:
+
+```sh
+harness run lab --runs 1
+harness status lab
+```
+
+When a generation closes, `harness status lab` says so, and the lab holds its
+events, its candidates, and the archive of the closed generation.

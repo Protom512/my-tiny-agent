@@ -1,3 +1,4 @@
+pub mod cli;
 pub mod git;
 pub mod job;
 pub mod lab;
@@ -8,4 +9,5 @@ pub mod report;
 pub mod rules;
 pub mod sandbox;
 pub mod spec;
+pub mod start;
 pub mod worker;

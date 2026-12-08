@@ -4,8 +4,8 @@
 use crate::spec::ObjectiveSpec;
 use harness_core::result::Direction;
 use harness_core::state::{CandidateStatus, CloseReason, Generation, State};
-use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 /// "keep なし K = 5"
 const NO_KEEP_LIMIT: usize = 5;
@@ -52,9 +52,7 @@ pub fn stop_reason(
         return Some(CloseReason::Target);
     }
     let (iterations, seconds) = budget_used(state, generation, now);
-    if iterations >= generation.budget.max_iterations as usize
-        || seconds >= generation.budget.max_seconds
-    {
+    if iterations >= generation.budget.max_iterations as usize || seconds >= generation.budget.max_seconds {
         return Some(CloseReason::Budget);
     }
 
@@ -133,8 +131,8 @@ pub fn loop_stop(
 mod tests {
     use super::*;
     use harness_core::event::{
-        BaselineMeasured, CandidateMeasured, CandidateProposed, CandidateVerdict, Event,
-        EventBody, GenerationClosed, GenerationOpened,
+        BaselineMeasured, CandidateMeasured, CandidateProposed, CandidateVerdict, Event, EventBody,
+        GenerationClosed, GenerationOpened,
     };
     use harness_core::fold;
     use harness_core::result::{Direction, GateResult, GateStatus, Metric};
@@ -189,11 +187,9 @@ mod tests {
             // A conclusive gate failure is the end of its lineage: revised up to the cap, then
             // final. A crash or an invalid measurement is recorded without a measurement.
             let lineage = match verdict {
-                Verdict::RejectGate => vec![
-                    (Verdict::Revise, true),
-                    (Verdict::Revise, true),
-                    (Verdict::RejectGate, true),
-                ],
+                Verdict::RejectGate => {
+                    vec![(Verdict::Revise, true), (Verdict::Revise, true), (Verdict::RejectGate, true)]
+                }
                 Verdict::Crash | Verdict::Invalid => vec![(*verdict, false)],
                 other => vec![(*other, true)],
             };
@@ -233,10 +229,7 @@ mod tests {
                 }
                 fold::apply(
                     &mut state,
-                    &event(EventBody::CandidateVerdict(CandidateVerdict {
-                        id: id.clone(),
-                        verdict,
-                    })),
+                    &event(EventBody::CandidateVerdict(CandidateVerdict { id: id.clone(), verdict })),
                 )
                 .unwrap();
                 revises = Some(id);
@@ -316,10 +309,7 @@ mod tests {
         // Short of the target the generation goes on, and without a target the rule never
         // fires.
         let below_target = objective(Some(99.0));
-        assert_eq!(
-            stop_reason(&state, "g1", OffsetDateTime::now_utc(), Some(&below_target)),
-            None
-        );
+        assert_eq!(stop_reason(&state, "g1", OffsetDateTime::now_utc(), Some(&below_target)), None);
         assert!(!target_reached(&state, &state.generations["g1"], &objective(None)));
     }
 
@@ -328,10 +318,7 @@ mod tests {
         // The metric reaches the target, but the gate failed: revise, not keep.
         let state = generation_with(&[Verdict::Revise], 100);
         let objective = objective(Some(100.0));
-        assert_eq!(
-            stop_reason(&state, "g1", OffsetDateTime::now_utc(), Some(&objective)),
-            None
-        );
+        assert_eq!(stop_reason(&state, "g1", OffsetDateTime::now_utc(), Some(&objective)), None);
     }
 
     #[test]

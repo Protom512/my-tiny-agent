@@ -50,10 +50,7 @@ pub enum GateStatus {
 
 impl Default for GateResult {
     fn default() -> Self {
-        Self {
-            status: GateStatus::Pass,
-            failures: Vec::new(),
-        }
+        Self { status: GateStatus::Pass, failures: Vec::new() }
     }
 }
 

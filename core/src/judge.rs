@@ -34,16 +34,17 @@ impl BaselineStats {
     /// Median and median absolute deviation of one metric's baseline repetitions.
     pub fn from_reps(reps: &[f64]) -> Option<Self> {
         let median = median(reps)?;
-        Some(Self {
-            median,
-            mad: median_absolute_deviation(reps, median),
-        })
+        Some(Self { median, mad: median_absolute_deviation(reps, median) })
     }
 
     /// Relative spread (MAD / |median|). A median near zero must have zero MAD.
     pub fn relative_spread(&self) -> f64 {
         if self.median.abs() <= f64::EPSILON {
-            if self.mad == 0.0 { 0.0 } else { f64::INFINITY }
+            if self.mad == 0.0 {
+                0.0
+            } else {
+                f64::INFINITY
+            }
         } else {
             self.mad / self.median.abs()
         }
@@ -61,11 +62,7 @@ pub fn median(values: &[f64]) -> Option<f64> {
     let mut sorted = values.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let mid = sorted.len() / 2;
-    Some(if sorted.len() % 2 == 0 {
-        (sorted[mid - 1] + sorted[mid]) / 2.0
-    } else {
-        sorted[mid]
-    })
+    Some(if sorted.len() % 2 == 0 { (sorted[mid - 1] + sorted[mid]) / 2.0 } else { sorted[mid] })
 }
 
 pub fn median_absolute_deviation(values: &[f64], center: f64) -> f64 {
@@ -155,30 +152,21 @@ mod tests {
             decide(baseline, 98.0, Direction::Lower, &gate, Judgment::default()),
             Verdict::RejectMetric
         );
-        assert_eq!(
-            decide(baseline, 97.0, Direction::Lower, &gate, Judgment::default()),
-            Verdict::Keep
-        );
+        assert_eq!(decide(baseline, 97.0, Direction::Lower, &gate, Judgment::default()), Verdict::Keep);
     }
 
     #[test]
     fn gate_failure_wins_over_improvement() {
         let baseline = stats(&[100.0; 5]);
         let gate = GateResult { status: GateStatus::Fail, failures: vec!["golden".into()] };
-        assert_eq!(
-            decide(baseline, 10.0, Direction::Lower, &gate, Judgment::default()),
-            Verdict::RejectGate
-        );
+        assert_eq!(decide(baseline, 10.0, Direction::Lower, &gate, Judgment::default()), Verdict::RejectGate);
     }
 
     #[test]
     fn higher_direction_inverts_the_delta() {
         let baseline = stats(&[100.0; 5]);
         let gate = GateResult { status: GateStatus::Pass, failures: vec![] };
-        assert_eq!(
-            decide(baseline, 103.0, Direction::Higher, &gate, Judgment::default()),
-            Verdict::Keep
-        );
+        assert_eq!(decide(baseline, 103.0, Direction::Higher, &gate, Judgment::default()), Verdict::Keep);
         assert_eq!(
             decide(baseline, 97.0, Direction::Higher, &gate, Judgment::default()),
             Verdict::RejectMetric

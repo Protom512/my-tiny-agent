@@ -72,12 +72,7 @@ pub struct Budget {
 
 impl Default for Budget {
     fn default() -> Self {
-        Self {
-            max_iterations: 100,
-            max_seconds: 3600,
-            max_tokens: 1_000_000,
-            revision_cap: 2,
-        }
+        Self { max_iterations: 100, max_seconds: 3600, max_tokens: 1_000_000, revision_cap: 2 }
     }
 }
 

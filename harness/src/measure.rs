@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 
 use harness_core::blob::BlobStore;
 use harness_core::judge::BaselineStats;
-use harness_core::result::{
-    GateResult, Metric, OracleResult, Timing, SCHEMA_VERSION,
-};
+use harness_core::result::{GateResult, Metric, OracleResult, Timing, SCHEMA_VERSION};
 use harness_core::Result;
 use serde::Deserialize;
 
@@ -31,6 +29,7 @@ pub struct Measurement {
 pub struct BaselineMeasurement {
     pub metrics: Vec<Metric>,
     pub mad: BTreeMap<String, f64>,
+    pub range: BTreeMap<String, f64>,
     pub evidence: Evidence,
 }
 
@@ -49,6 +48,7 @@ pub enum BaselineOutcome {
 struct Collected {
     metrics: Vec<Metric>,
     mad: BTreeMap<String, f64>,
+    range: BTreeMap<String, f64>,
     evidence: Evidence,
 }
 
@@ -64,12 +64,11 @@ pub fn baseline(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<BaselineO
         CollectOutcome::Done(collected) => BaselineOutcome::Measured(BaselineMeasurement {
             metrics: collected.metrics,
             mad: collected.mad,
+            range: collected.range,
             evidence: collected.evidence,
         }),
         CollectOutcome::Crash { reason, evidence } => BaselineOutcome::Crash { reason, evidence },
-        CollectOutcome::Invalid { reason, evidence } => {
-            BaselineOutcome::Invalid { reason, evidence }
-        }
+        CollectOutcome::Invalid { reason, evidence } => BaselineOutcome::Invalid { reason, evidence },
     })
 }
 
@@ -95,11 +94,7 @@ pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
             return Ok(Outcome::Invalid { reason, evidence });
         }
     };
-    let Collected {
-        metrics,
-        mad: _,
-        mut evidence,
-    } = collected;
+    let Collected { metrics, mad: _, range: _, mut evidence } = collected;
 
     let gate_entry = oracle::run_entry(
         &spec.gate.command,
@@ -202,6 +197,7 @@ fn collect(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<CollectOutcome
 
     let mut metrics = Vec::new();
     let mut mad = BTreeMap::new();
+    let mut range = BTreeMap::new();
     for (name, values) in &samples {
         let stats = BaselineStats::from_reps(values)
             .ok_or_else(|| harness_core::Error::Runner(format!("metric {name} has no samples")))?;
@@ -213,11 +209,14 @@ fn collect(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<CollectOutcome
                 direction: shape.direction,
             });
             mad.insert(name.clone(), stats.mad);
+            let spread =
+                values.iter().cloned().fold(f64::NAN, f64::max) - values.iter().cloned().fold(f64::NAN, f64::min);
+            range.insert(name.clone(), spread);
         }
     }
     metrics.sort_by(|a, b| a.name.cmp(&b.name));
 
-    Ok(CollectOutcome::Done(Collected { metrics, mad, evidence }))
+    Ok(CollectOutcome::Done(Collected { metrics, mad, range, evidence }))
 }
 
 fn execution_failure(run: &RawRun, label: &str, timeout_sec: u64) -> Option<String> {
@@ -248,18 +247,12 @@ fn check_metric_shape(
         }
         if previous.is_empty() && metric.name == spec.objective.metric {
             if metric.direction != spec.objective.direction {
-                return Err(format!(
-                    "metric {} direction does not match the spec",
-                    metric.name
-                ));
+                return Err(format!("metric {} direction does not match the spec", metric.name));
             }
         }
     }
     if previous.is_empty() && !seen.contains_key(&spec.objective.metric) {
-        return Err(format!(
-            "objective metric {} is missing from the oracle output",
-            spec.objective.metric
-        ));
+        return Err(format!("objective metric {} is missing from the oracle output", spec.objective.metric));
     }
     if !previous.is_empty() && seen.len() != previous.len() {
         return Err("metric set changed between repetitions".into());
@@ -302,9 +295,8 @@ mod tests {
     }
 
     fn spec(oracle_command: &[&str], gate_command: &[&str]) -> Spec {
-        let argv = |values: &[&str]| -> Vec<String> {
-            values.iter().map(|value| value.to_string()).collect()
-        };
+        let argv =
+            |values: &[&str]| -> Vec<String> { values.iter().map(|value| value.to_string()).collect() };
         serde_json::from_value(serde_json::json!({
             "schemaVersion": 1,
             "generation": {
@@ -328,11 +320,8 @@ mod tests {
 
     fn measure_in(oracle_command: &[&str], gate_command: &[&str]) -> Result<Outcome> {
         let work = work_dir();
-        let outcome = measure(
-            &spec(oracle_command, gate_command),
-            &work,
-            &BlobStore::new(work.join("blobs")),
-        );
+        let outcome =
+            measure(&spec(oracle_command, gate_command), &work, &BlobStore::new(work.join("blobs")));
         assert!(!result_file(&work).exists(), "result file must not linger");
         fs::remove_dir_all(&work).unwrap();
         outcome
@@ -370,7 +359,11 @@ mod tests {
 
     #[test]
     fn oracle_stdout_is_evidence_only() {
-        let outcome = measure_in(&["cmd", "/D", "/Q", "/C", "type", "result.json"], &["cmd", "/D", "/Q", "/C", "exit", "0"]).unwrap();
+        let outcome = measure_in(
+            &["cmd", "/D", "/Q", "/C", "type", "result.json"],
+            &["cmd", "/D", "/Q", "/C", "exit", "0"],
+        )
+        .unwrap();
         let Outcome::Invalid { reason, .. } = outcome else {
             panic!("expected an invalid verdict");
         };

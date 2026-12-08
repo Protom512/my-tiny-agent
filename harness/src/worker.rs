@@ -108,10 +108,7 @@ fn number(value: f64) -> String {
 
 /// An enum as the state file spells it (`lower`, `keep`, `revise`).
 fn word<T: Serialize>(value: T) -> String {
-    serde_json::to_value(value)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_string))
-        .unwrap_or_default()
+    serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default()
 }
 
 /// The worker's run, as the harness saw it.
@@ -134,14 +131,9 @@ const EXIT_GRACE: Duration = Duration::from_secs(10);
 /// on the process count (a real worker runs `cargo build`), killed on timeout and when the
 /// harness exits.
 pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<WorkerRun> {
-    let (program, args) = proposer
-        .command
-        .split_first()
-        .ok_or_else(|| Error::Runner("proposer.command is empty".into()))?;
-    let limits = Limits {
-        active_processes: 0,
-        ..Limits::default()
-    };
+    let (program, args) =
+        proposer.command.split_first().ok_or_else(|| Error::Runner("proposer.command is empty".into()))?;
+    let limits = Limits { active_processes: 0, ..Limits::default() };
     let job = Job::create(limits)?;
     let mut command = Command::new(program);
     command
@@ -159,18 +151,9 @@ pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<Worker
         .stderr(Stdio::piped());
     let started = Instant::now();
     let mut child = job.spawn(&mut command)?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| Error::Runner("worker stdin pipe missing".into()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| Error::Runner("worker stdout pipe missing".into()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| Error::Runner("worker stderr pipe missing".into()))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| Error::Runner("worker stdin pipe missing".into()))?;
+    let stdout = child.stdout.take().ok_or_else(|| Error::Runner("worker stdout pipe missing".into()))?;
+    let stderr = child.stderr.take().ok_or_else(|| Error::Runner("worker stderr pipe missing".into()))?;
     // The prompt goes in on a thread: a large one must not deadlock against the output pipes.
     // Each thread hands its result to the run through a channel — a join with a bound, since
     // an unbounded join waits for whatever process still holds the other end of the pipe.
@@ -211,12 +194,7 @@ pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<Worker
     let stderr = collect(stderr_reader, "stderr reader")?.unwrap_or_else(|| Ok(Vec::new()))?;
     // A worker that exits without reading its prompt leaves the writer on a closed pipe.
     let _ = collect(writer, "prompt writer");
-    Ok(WorkerRun {
-        exit_code,
-        timed_out,
-        stdout,
-        stderr,
-    })
+    Ok(WorkerRun { exit_code, timed_out, stdout, stderr })
 }
 
 fn spawn_reader(pipe: impl std::io::Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
@@ -305,21 +283,13 @@ fn csi_end(bytes: &[u8], start: usize) -> Option<usize> {
         return None;
     }
     i += 1;
-    while bytes
-        .get(i)
-        .copied()
-        .is_some_and(|c| c.is_ascii_digit() || c == b';' || c == b'?')
-    {
+    while bytes.get(i).copied().is_some_and(|c| c.is_ascii_digit() || c == b';' || c == b'?') {
         i += 1;
     }
     while bytes.get(i).copied().is_some_and(|c| (b' '..=b'/').contains(&c)) {
         i += 1;
     }
-    bytes
-        .get(i)
-        .copied()
-        .is_some_and(|c| (b'@'..=b'~').contains(&c))
-        .then_some(i + 1)
+    bytes.get(i).copied().is_some_and(|c| (b'@'..=b'~').contains(&c)).then_some(i + 1)
 }
 
 #[cfg(test)]
@@ -350,12 +320,7 @@ mod tests {
             status,
             metrics: ms
                 .map(|value| {
-                    vec![Metric {
-                        name: "ms".into(),
-                        value,
-                        unit: None,
-                        direction: Direction::Lower,
-                    }]
+                    vec![Metric { name: "ms".into(), value, unit: None, direction: Direction::Lower }]
                 })
                 .unwrap_or_default(),
             gate: (!failures.is_empty()).then(|| GateResult {
@@ -434,11 +399,7 @@ mod tests {
 
     #[test]
     fn out_of_scope_reports_every_offending_path_sorted() {
-        let universe = [
-            "src".to_string(),
-            "docs".to_string(),
-            "Cargo.toml".to_string(),
-        ];
+        let universe = ["src".to_string(), "docs".to_string(), "Cargo.toml".to_string()];
         let changes = [
             "src/a.rs",
             "src/deep/b.rs",
@@ -449,10 +410,7 @@ mod tests {
             "srcx",
             "Cargo.lock",
         ];
-        assert_eq!(
-            out_of_scope(&changes, &universe),
-            ["Cargo.lock", "notes.txt", "srcevil.rs", "srcx"]
-        );
+        assert_eq!(out_of_scope(&changes, &universe), ["Cargo.lock", "notes.txt", "srcevil.rs", "srcx"]);
         assert!(out_of_scope(&changes[..4], &universe).is_empty());
     }
 
@@ -490,10 +448,7 @@ mod tests {
             "findstr \"^\" > \"%WORKER_PROMPT_COPY%\"\necho %WORKER_MARK%\necho to stderr 1>&2\nexit /b 0\n",
         );
         let proposer = ProposerSpec {
-            command: ["cmd", "/D", "/Q", "/C", "stub.cmd"]
-                .iter()
-                .map(|part| part.to_string())
-                .collect(),
+            command: ["cmd", "/D", "/Q", "/C", "stub.cmd"].iter().map(|part| part.to_string()).collect(),
             timeout_sec: 30,
             env: [
                 ("WORKER_MARK".to_string(), "halve ms".to_string()),

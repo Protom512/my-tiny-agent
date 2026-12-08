@@ -32,9 +32,8 @@ pub fn load(path: &Path) -> Result<Vec<Event>> {
         if line.trim().is_empty() {
             continue;
         }
-        let event = serde_json::from_str(&line).map_err(|error| {
-            crate::Error::Schema(format!("event log line {}: {error}", index + 1))
-        })?;
+        let event = serde_json::from_str(&line)
+            .map_err(|error| crate::Error::Schema(format!("event log line {}: {error}", index + 1)))?;
         events.push(event);
     }
     Ok(events)
@@ -57,9 +56,7 @@ mod tests {
     use uuid::Uuid;
 
     fn temp_log() -> std::path::PathBuf {
-        std::env::temp_dir()
-            .join(format!("harness-log-{}", Uuid::new_v4()))
-            .join("events.jsonl")
+        std::env::temp_dir().join(format!("harness-log-{}", Uuid::new_v4())).join("events.jsonl")
     }
 
     fn opened() -> Event {
@@ -107,11 +104,7 @@ mod tests {
     fn malformed_line_reports_position() {
         let path = temp_log();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(
-            &path,
-            format!("{}\nnot json\n", serde_json::to_string(&opened()).unwrap()),
-        )
-        .unwrap();
+        fs::write(&path, format!("{}\nnot json\n", serde_json::to_string(&opened()).unwrap())).unwrap();
         let error = load(&path).unwrap_err().to_string();
         assert!(error.contains("line 2"), "{error}");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
