@@ -1,114 +1,57 @@
 use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
-
 use crate::result::{GateResult, Metric};
 use crate::state::{Budget, CloseReason, ModelState, Scope, TransformClass, Verdict};
 use crate::Result;
-
 pub const EVENT_SCHEMA_VERSION: u32 = 1;
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Event {
-    pub schema_version: u32,
-    pub event_id: String,
-    pub at: String,
+pub struct Event { pub schema_version: u32,     pub event_id: String,     pub at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub generation: Option<String>,
-    #[serde(flatten)]
-    pub body: EventBody,
-}
-
+    pub generation: Option<String>,     #[serde(flatten)]
+    pub body: EventBody, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
-pub enum EventBody {
-    GenerationOpened(GenerationOpened),
-    GenerationClosed(GenerationClosed),
-    BaselineMeasured(BaselineMeasured),
-    CandidateProposed(CandidateProposed),
-    CandidateMeasured(CandidateMeasured),
-    CandidateVerdict(CandidateVerdict),
-    ScopeChanged(ScopeChanged),
-}
-
+pub enum EventBody { GenerationOpened(GenerationOpened),     GenerationClosed(GenerationClosed),
+    BaselineMeasured(BaselineMeasured),     CandidateProposed(CandidateProposed),
+    CandidateMeasured(CandidateMeasured),     CandidateVerdict(CandidateVerdict),
+    ScopeChanged(ScopeChanged),     ProposalRefused(ProposalRefused), }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationOpened {
-    pub id: String,
-    pub class: TransformClass,
-    pub spec_hash: String,
-    pub oracle_hash: String,
-    pub gate_hash: String,
-    pub base_commit: String,
-    pub budget: Budget,
-    pub scope: Scope,
-}
-
+    pub id: String,     pub class: TransformClass,     pub spec_hash: String,     pub oracle_hash: String,
+    pub gate_hash: String,     pub base_commit: String,     pub budget: Budget,     pub scope: Scope, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GenerationClosed {
-    pub reason: CloseReason,
-}
-
+pub struct GenerationClosed { pub reason: CloseReason, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BaselineMeasured {
-    pub epoch: u32,
-    pub reps: u32,
-    pub metrics: Vec<Metric>,
+pub struct BaselineMeasured { pub epoch: u32,     pub reps: u32,     pub metrics: Vec<Metric>,
     /// Median absolute deviation per metric, from the same repetitions as `metrics`.
-    pub mad: BTreeMap<String, f64>,
-    pub model_state: ModelState,
-}
-
+    pub mad: BTreeMap<String, f64>,     pub model_state: ModelState, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CandidateProposed {
-    pub id: String,
-    pub commit: String,
+pub struct CandidateProposed { pub id: String,     pub commit: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub revises: Option<String>,
-}
-
+    pub revises: Option<String>, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateMeasured {
-    pub id: String,
-    pub metrics: Vec<Metric>,
-    pub gate: GateResult,
-    pub baseline_epoch: u32,
-}
-
+    pub id: String,     pub metrics: Vec<Metric>,     pub gate: GateResult,     pub baseline_epoch: u32, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CandidateVerdict {
-    pub id: String,
-    pub verdict: Verdict,
-}
-
+pub struct CandidateVerdict { pub id: String,     pub verdict: Verdict, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ScopeChanged {
-    pub scope: Scope,
-}
-
-impl Event {
-    pub fn new(body: EventBody) -> Result<Self> {
-        Self::with_generation(None, body)
-    }
-
-    pub fn with_generation(generation: Option<String>, body: EventBody) -> Result<Self> {
-        Ok(Self {
-            schema_version: EVENT_SCHEMA_VERSION,
-            event_id: Uuid::new_v4().to_string(),
-            at: OffsetDateTime::now_utc().format(&Rfc3339)?,
-            generation,
-            body,
-        })
-    }
-}
+pub struct ScopeChanged { pub scope: Scope, }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProposalRefused { pub reason: String, }
+impl Event { pub fn new(body: EventBody) -> Result<Self> { Self::with_generation(None, body) }
+    pub fn with_generation(generation: Option<String>, body: EventBody) -> Result<Self> { Ok(Self {
+            schema_version: EVENT_SCHEMA_VERSION,             event_id: Uuid::new_v4().to_string(),
+            at: OffsetDateTime::now_utc().format(&Rfc3339)?,             generation,             body, }) } }

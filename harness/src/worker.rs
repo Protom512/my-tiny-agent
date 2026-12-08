@@ -1,297 +1,188 @@
 //! The worker job of `harness propose` (harness-design.md 10 I2): what the worker is told,
 //! the supervised run, and what comes out of it.
-
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
-
 use harness_core::result::Direction;
 use harness_core::state::Candidate;
 use harness_core::{Error, Result};
 use serde::Serialize;
-
 use crate::job::{Job, Limits};
-use crate::oracle::read_all;
 use crate::spec::ProposerSpec;
-
 /// What the worker is told. A projection (harness-design.md 2.8): the oracle, the gate and the
 /// acceptance tests are not part of it.
 pub struct Projection<'a> {
-    pub candidate: &'a str,
-    pub work: &'a Path,
-    pub metric: &'a str,
-    pub direction: Direction,
+    pub candidate: &'a str,     pub work: &'a Path,     pub metric: &'a str,     pub direction: Direction,
     /// The objective metric of the current baseline epoch.
-    pub baseline: f64,
-    /// `scope.current`: where the worker may edit.
-    pub scope: &'a [String],
-    /// The `--task` file, verbatim.
-    pub task: Option<&'a [u8]>,
-    /// The generation's candidates so far, in proposal order.
-    pub earlier: &'a [&'a Candidate],
-    /// The candidate this one revises, when it does.
-    pub revises: Option<&'a Candidate>,
-}
-
+    pub baseline: f64, /// `scope.current`: where the worker may edit.
+    pub scope: &'a [String], /// The `--task` file, verbatim.
+    pub task: Option<&'a [u8]>, /// The generation's candidates so far, in proposal order.
+    pub earlier: &'a [&'a Candidate], /// The candidate this one revises, when it does.
+    pub revises: Option<&'a Candidate>, }
 /// The prompt: the required lines first, then each section that has content, in this order:
 /// Task, Earlier candidates, Revision.
-pub fn prompt(projection: &Projection) -> Vec<u8> {
-    let p = projection;
-    let header = format!(
-        "# Candidate {id}\n\
+pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
+    let header = format!( "# Candidate {id}\n\
          Work directory: {work}\n\
          Metric: {metric} ({direction} is better)\n\
          Baseline: {metric}={baseline}\n\
          You may edit only: {scope}\n\
          Do not run git; the harness commits for you.\n",
-        id = p.candidate,
-        work = p.work.display(),
-        metric = p.metric,
-        direction = word(p.direction),
-        baseline = number(p.baseline),
-        scope = p.scope.join(", "),
-    );
+        id = p.candidate,         work = p.work.display(),         metric = p.metric,
+        direction = word(p.direction),         baseline = number(p.baseline), scope = p.scope.join(", "), );
     let mut prompt = header.into_bytes();
-    if let Some(task) = p.task.filter(|task| !task.is_empty()) {
-        section(&mut prompt, b"## Task");
+    if let Some(task) = p.task.filter(|task| !task.is_empty()) { section(&mut prompt, b"## Task");
         prompt.extend_from_slice(task);
-        if !task.ends_with(b"\n") {
-            prompt.push(b'\n');
-        }
-    }
-    if !p.earlier.is_empty() {
-        section(&mut prompt, b"## Earlier candidates");
-        for candidate in p.earlier {
-            let value = candidate
-                .metrics
-                .iter()
-                .find(|metric| metric.name == p.metric)
-                .map(|metric| number(metric.value))
-                .unwrap_or_else(|| "-".to_string());
-            let line = format!(
-                "- {} {} {} {}={}\n",
-                candidate.seq,
-                candidate.id,
-                word(candidate.status),
-                p.metric,
-                value,
-            );
-            prompt.extend_from_slice(line.as_bytes());
-        }
-    }
-    if let Some(revised) = p.revises {
-        section(&mut prompt, b"## Revision");
+        if !task.ends_with(b"\n") { prompt.push(b'\n'); } }
+    if !p.earlier.is_empty() { section(&mut prompt, b"## Earlier candidates");
+        for candidate in p.earlier { let value = candidate .metrics .iter() .find(|metric| metric.name == p.metric)
+                .map(|metric| number(metric.value)) .unwrap_or_else(|| "-".to_string());
+            let line = format!( "- {} {} {} {}={}\n",
+                candidate.seq,                 candidate.id,                 word(candidate.status),
+                p.metric,                 value,             );
+            prompt.extend_from_slice(line.as_bytes()); } }
+    if let Some(revised) = p.revises { section(&mut prompt, b"## Revision");
         let heading = format!("Revises: {}\nGate failures:\n", revised.id);
         prompt.extend_from_slice(heading.as_bytes());
         for failure in revised.gate.iter().flat_map(|gate| &gate.failures) {
             prompt.extend_from_slice(failure.as_bytes());
-            prompt.push(b'\n');
-        }
-    }
-    prompt
-}
-
+            prompt.push(b'\n'); } }
+    prompt }
 /// A blank line, then the heading: sections are separated from what precedes them.
-fn section(prompt: &mut Vec<u8>, heading: &[u8]) {
-    prompt.push(b'\n');
+fn section(prompt: &mut Vec<u8>, heading: &[u8]) { prompt.push(b'\n');
     prompt.extend_from_slice(heading);
-    prompt.push(b'\n');
-}
-
+    prompt.push(b'\n'); }
 /// A number as the metrics write it (`100.0`, not `100`).
-fn number(value: f64) -> String {
-    serde_json::Value::from(value).to_string()
-}
-
+fn number(value: f64) -> String { serde_json::Value::from(value).to_string() }
 /// An enum as the state file spells it (`lower`, `keep`, `revise`).
-fn word<T: Serialize>(value: T) -> String {
-    serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default()
-}
-
+pub(crate) fn word<T: Serialize>(value: T) -> String {
+    serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default() }
 /// The worker's run, as the harness saw it.
 #[derive(Debug)]
 pub struct WorkerRun {
-    pub exit_code: Option<i32>,
-    pub timed_out: bool,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
+    pub exit_code: Option<i32>,     pub timed_out: bool,     pub silent: Option<u64>,     pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>, }
 /// How long processes the worker left behind may keep the job alive after it exited.
 const PIPE_GRACE: Duration = Duration::from_secs(5);
 /// How long terminating the job may take, and how long each reader or the writer may keep the
 /// run waiting for its last bytes.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
-
 /// Run `proposer.command` in `work` with the caller's environment plus `proposer.env`, and the
 /// prompt on stdin. The process tree sits in a Job Object: `Limits::default()` memory, no limit
 /// on the process count (a real worker runs `cargo build`), killed on timeout and when the
 /// harness exits.
-pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<WorkerRun> {
-    let (program, args) =
+pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<WorkerRun> { let (program, args) =
         proposer.command.split_first().ok_or_else(|| Error::Runner("proposer.command is empty".into()))?;
     let limits = Limits { active_processes: 0, ..Limits::default() };
     let job = Job::create(limits)?;
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .current_dir(work)
-        .envs(&proposer.env)
+    command .args(args) .current_dir(work) .envs(&proposer.env)
         // Plain text only: the commit subject is a stdout line, and color codes would mangle
-        // it. These overwrite whatever the caller's environment carries of the same names.
-        .env("NO_COLOR", "1")
-        .env("TERM", "dumb")
-        .env("CLICOLOR", "0")
-        .env("CLICOLOR_FORCE", "0")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        // it. These overwrite whatever the caller's environment carries of the same names. .env("NO_COLOR", "1")
+        .env("TERM", "dumb") .env("CLICOLOR", "0") .env("CLICOLOR_FORCE", "0")
+        .stdin(Stdio::piped()) .stdout(Stdio::piped()) .stderr(Stdio::piped());
     let started = Instant::now();
     let mut child = job.spawn(&mut command)?;
     let mut stdin = child.stdin.take().ok_or_else(|| Error::Runner("worker stdin pipe missing".into()))?;
     let stdout = child.stdout.take().ok_or_else(|| Error::Runner("worker stdout pipe missing".into()))?;
     let stderr = child.stderr.take().ok_or_else(|| Error::Runner("worker stderr pipe missing".into()))?;
+    let last_byte = Arc::new(Mutex::new(Instant::now()));
     // The prompt goes in on a thread: a large one must not deadlock against the output pipes.
     // Each thread hands its result to the run through a channel — a join with a bound, since
     // an unbounded join waits for whatever process still holds the other end of the pipe.
-    let writer = {
-        let (sender, receiver) = mpsc::channel();
+    let writer = { let (sender, receiver) = mpsc::channel();
         let prompt = prompt.to_vec();
-        thread::spawn(move || {
-            let written = stdin.write_all(&prompt);
-            let _ = sender.send(written);
-        });
-        receiver
-    };
-    let stdout_reader = spawn_reader(stdout);
-    let stderr_reader = spawn_reader(stderr);
-
+        thread::spawn(move || { let written = stdin.write_all(&prompt);
+            let _ = sender.send(written); });
+        receiver };
+    let stdout_reader = spawn_reader(stdout, last_byte.clone());
+    let stderr_reader = spawn_reader(stderr, last_byte.clone());
     let deadline = started + Duration::from_secs(proposer.timeout_sec);
-    let (exit_code, timed_out) = loop {
-        if let Some(status) = child.try_wait()? {
-            break (status.code(), false);
-        }
-        if Instant::now() >= deadline {
-            job.terminate();
+    let mut silent = None;
+    let (exit_code, timed_out) = loop { if let Some(status) = child.try_wait()? { break (status.code(), false); }
+        let now = Instant::now();
+        if now >= deadline { job.terminate();
             child.wait()?;
             job.wait_empty(EXIT_GRACE);
-            break (None, true);
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
+            break (None, true); }
+        if proposer.hang_sec
+            .is_some_and(|hang_sec| now.duration_since(*last_byte.lock().unwrap()) >= Duration::from_secs(hang_sec))
+        { job.terminate();
+            child.wait()?;
+            job.wait_empty(EXIT_GRACE);
+            silent = proposer.hang_sec;
+            break (None, false); }
+        thread::sleep(Duration::from_millis(20)); };
     // The worker's exit code is decided; processes it left behind change nothing
     // (harness-design.md 8.6). Give the rest of the job a moment to end on its own, then take
     // it down: a grandchild that inherited a pipe must not keep a reader or the writer
     // waiting, and one that closed all three must not go on editing the tree.
-    if !job.wait_empty(PIPE_GRACE) {
-        job.terminate();
-        job.wait_empty(EXIT_GRACE);
-    }
+    if !job.wait_empty(PIPE_GRACE) { job.terminate();
+        job.wait_empty(EXIT_GRACE); }
     let stdout = collect(stdout_reader, "stdout reader")?.unwrap_or_else(|| Ok(Vec::new()))?;
     let stderr = collect(stderr_reader, "stderr reader")?.unwrap_or_else(|| Ok(Vec::new()))?;
     // A worker that exits without reading its prompt leaves the writer on a closed pipe.
     let _ = collect(writer, "prompt writer");
-    Ok(WorkerRun { exit_code, timed_out, stdout, stderr })
-}
-
-fn spawn_reader(pipe: impl std::io::Read + Send + 'static) -> mpsc::Receiver<std::io::Result<Vec<u8>>> {
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let _ = sender.send(read_all(pipe));
-    });
-    receiver
-}
-
+    Ok(WorkerRun { exit_code, timed_out, silent, stdout, stderr }) }
+fn spawn_reader(     pipe: impl std::io::Read + Send + 'static,     last_byte: Arc<Mutex<Instant>>,
+) -> mpsc::Receiver<std::io::Result<Vec<u8>>> { let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || { let mut source = pipe;
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let read = loop { match source.read(&mut chunk) { Ok(0) => break Ok(buffer),                 Ok(n) => {
+                    buffer.extend_from_slice(&chunk[..n]);
+                    *last_byte.lock().unwrap() = Instant::now(); }
+                Err(error) => break Err(error),             } };
+        let _ = sender.send(read); });
+    receiver }
 /// The result a spawned thread hands over, at most `EXIT_GRACE` after the job went empty. A
 /// thread still silent then has nothing to hand over that matters: `None`.
-fn collect<T>(receiver: mpsc::Receiver<T>, what: &str) -> Result<Option<T>> {
-    match receiver.recv_timeout(EXIT_GRACE) {
-        Ok(value) => Ok(Some(value)),
-        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Runner(format!("{what} panicked"))),
-    }
-}
-
+fn collect<T>(receiver: mpsc::Receiver<T>, what: &str) -> Result<Option<T>> { match receiver.recv_timeout(EXIT_GRACE) {
+        Ok(value) => Ok(Some(value)),         Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Runner(format!("{what} panicked"))), } }
 /// The changed paths outside `universe`, sorted. Entries are literal file or directory paths:
 /// a path is inside when it equals an entry or lies under `<entry>/`.
 pub fn out_of_scope(changes: &[impl AsRef<str>], universe: &[String]) -> Vec<String> {
-    let mut outside: Vec<String> = changes
-        .iter()
-        .map(|path| path.as_ref())
-        .filter(|path| !universe.iter().any(|entry| inside(path, entry)))
-        .map(str::to_string)
-        .collect();
+    let mut outside: Vec<String> = changes .iter() .map(|path| path.as_ref())
+        .filter(|path| !universe.iter().any(|entry| inside(path, entry))) .map(str::to_string) .collect();
     outside.sort();
-    outside
-}
-
-fn inside(path: &str, entry: &str) -> bool {
-    let entry = entry.trim_end_matches('/');
-    path == entry || path.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/'))
-}
-
+    outside }
+fn inside(path: &str, entry: &str) -> bool { let entry = entry.trim_end_matches('/');
+    path == entry || path.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/')) }
 /// The commit subject of the worker's candidate: the first stdout line that survives
 /// cleaning, at most 72 characters; `candidate <id>` when stdout says nothing usable.
 pub fn commit_subject(stdout: &[u8], candidate: &str) -> String {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .map(plain_line)
-        .find(|line| !line.is_empty())
-        .map(|line| line.chars().take(72).collect())
-        .unwrap_or_else(|| format!("candidate {candidate}"))
-}
-
+    String::from_utf8_lossy(stdout) .lines() .map(plain_line) .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(72).collect()) .unwrap_or_else(|| format!("candidate {candidate}")) }
 /// A stdout line as plain text: ANSI escape sequences gone, every other control character
 /// (C0, DEL, C1) a space, runs of whitespace one space, trimmed.
 fn plain_line(line: &str) -> String {
-    strip_ansi(line)
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<&str>>()
-        .join(" ")
-}
-
+    strip_ansi(line) .chars() .map(|c| if c.is_control() { ' ' } else { c }) .collect::<String>()
+        .split_whitespace() .collect::<Vec<&str>>() .join(" ") }
 /// `ESC [ [0-9;?]* [ -/]* [@-~]` sequences and bare ESC bytes removed.
-fn strip_ansi(text: &str) -> String {
-    let bytes = text.as_bytes();
+fn strip_ansi(text: &str) -> String { let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == 0x1b {
+    while i < bytes.len() { if bytes[i] == 0x1b {
             // A sequence is skipped whole, a stray ESC byte goes; both are ASCII, so a
             // multi-byte character never begins inside a skipped span.
             i = csi_end(bytes, i).unwrap_or(i + 1);
-            continue;
-        }
+            continue; }
         let ch = text[i..].chars().next().expect("index at a char boundary");
         out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
+        i += ch.len_utf8(); }
+    out }
 /// The index just past the CSI sequence starting at `start` (whose byte there is ESC), when
 /// the bytes after it follow the pattern.
-fn csi_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let mut i = start + 1;
-    if bytes.get(i).copied() != Some(b'[') {
-        return None;
-    }
+fn csi_end(bytes: &[u8], start: usize) -> Option<usize> { let mut i = start + 1;
+    if bytes.get(i).copied() != Some(b'[') { return None; }
     i += 1;
-    while bytes.get(i).copied().is_some_and(|c| c.is_ascii_digit() || c == b';' || c == b'?') {
-        i += 1;
-    }
-    while bytes.get(i).copied().is_some_and(|c| (b' '..=b'/').contains(&c)) {
-        i += 1;
-    }
-    bytes.get(i).copied().is_some_and(|c| (b'@'..=b'~').contains(&c)).then_some(i + 1)
-}
-
+    while bytes.get(i).copied().is_some_and(|c| c.is_ascii_digit() || c == b';' || c == b'?') { i += 1; }
+    while bytes.get(i).copied().is_some_and(|c| (b' '..=b'/').contains(&c)) { i += 1; }
+    bytes.get(i).copied().is_some_and(|c| (b'@'..=b'~').contains(&c)).then_some(i + 1) }
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,6 +341,7 @@ mod tests {
         let proposer = ProposerSpec {
             command: ["cmd", "/D", "/Q", "/C", "stub.cmd"].iter().map(|part| part.to_string()).collect(),
             timeout_sec: 30,
+            hang_sec: None,
             env: [
                 ("WORKER_MARK".to_string(), "halve ms".to_string()),
                 ("WORKER_PROMPT_COPY".to_string(), copy.display().to_string()),
@@ -480,6 +372,7 @@ mod tests {
                 .map(|part| part.to_string())
                 .collect(),
             timeout_sec: 1,
+            hang_sec: None,
             env: Default::default(),
         };
         let run = run(&proposer, &dir, b"prompt\n").unwrap();

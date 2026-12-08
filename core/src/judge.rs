@@ -1,108 +1,44 @@
 //! Judgment over repeated measurements: medians, spread validity, and verdicts.
-
 use crate::result::{Direction, GateResult, GateStatus};
 use crate::state::Verdict;
-
 pub const DEFAULT_REPS: u32 = 5;
 pub const DEFAULT_MIN_EFFECT: f64 = 0.02;
 pub const DEFAULT_MAX_RELATIVE_SPREAD: f64 = 0.10;
-
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Judgment {
-    pub reps: u32,
-    pub min_effect: f64,
-    pub max_relative_spread: f64,
-}
-
-impl Default for Judgment {
-    fn default() -> Self {
-        Self {
-            reps: DEFAULT_REPS,
-            min_effect: DEFAULT_MIN_EFFECT,
-            max_relative_spread: DEFAULT_MAX_RELATIVE_SPREAD,
-        }
-    }
-}
-
+pub struct Judgment { pub reps: u32,     pub min_effect: f64,     pub max_relative_spread: f64, }
+impl Default for Judgment { fn default() -> Self { Self {
+            reps: DEFAULT_REPS,             min_effect: DEFAULT_MIN_EFFECT,
+            max_relative_spread: DEFAULT_MAX_RELATIVE_SPREAD,         } } }
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BaselineStats {
-    pub median: f64,
-    pub mad: f64,
-}
-
-impl BaselineStats {
-    /// Median and median absolute deviation of one metric's baseline repetitions.
-    pub fn from_reps(reps: &[f64]) -> Option<Self> {
-        let median = median(reps)?;
-        Some(Self { median, mad: median_absolute_deviation(reps, median) })
-    }
-
+pub struct BaselineStats { pub median: f64,     pub mad: f64, }
+impl BaselineStats { /// Median and median absolute deviation of one metric's baseline repetitions.
+    pub fn from_reps(reps: &[f64]) -> Option<Self> { let median = median(reps)?;
+        Some(Self { median, mad: median_absolute_deviation(reps, median) }) }
     /// Relative spread (MAD / |median|). A median near zero must have zero MAD.
-    pub fn relative_spread(&self) -> f64 {
-        if self.median.abs() <= f64::EPSILON {
-            if self.mad == 0.0 {
-                0.0
-            } else {
-                f64::INFINITY
-            }
-        } else {
-            self.mad / self.median.abs()
-        }
-    }
-
-    pub fn is_valid(&self, judgment: Judgment) -> bool {
-        self.relative_spread() <= judgment.max_relative_spread
-    }
-}
-
-pub fn median(values: &[f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
+    pub fn relative_spread(&self) -> f64 { if self.median.abs() <= f64::EPSILON { if self.mad == 0.0 { 0.0 } else {
+                f64::INFINITY } } else { self.mad / self.median.abs() } }
+    pub fn is_valid(&self, judgment: Judgment) -> bool { self.relative_spread() <= judgment.max_relative_spread } }
+pub fn median(values: &[f64]) -> Option<f64> { if values.is_empty() { return None; }
     let mut sorted = values.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
     let mid = sorted.len() / 2;
-    Some(if sorted.len() % 2 == 0 { (sorted[mid - 1] + sorted[mid]) / 2.0 } else { sorted[mid] })
-}
-
+    Some(if sorted.len() % 2 == 0 { (sorted[mid - 1] + sorted[mid]) / 2.0 } else { sorted[mid] }) }
 pub fn median_absolute_deviation(values: &[f64], center: f64) -> f64 {
     let deviations: Vec<f64> = values.iter().map(|v| (v - center).abs()).collect();
-    median(&deviations).unwrap_or(0.0)
-}
-
+    median(&deviations).unwrap_or(0.0) }
 /// Improvement of `candidate` over `baseline` in metric units.
 /// Follows the metric's declared direction.
-pub fn improvement(baseline: BaselineStats, candidate: f64, direction: Direction) -> f64 {
-    match direction {
-        Direction::Lower => baseline.median - candidate,
-        Direction::Higher => candidate - baseline.median,
-    }
-}
-
+pub fn improvement(baseline: BaselineStats, candidate: f64, direction: Direction) -> f64 { match direction {
+        Direction::Lower => baseline.median - candidate, Direction::Higher => candidate - baseline.median,     } }
 /// A keep needs the objective improvement above `max(min_effect * |median|, 3 * MAD)` and a
 /// passing gate. Gate failure takes precedence over metric rejection. An invalid baseline
 /// cannot decide.
-pub fn decide(
-    baseline: BaselineStats,
-    candidate: f64,
-    direction: Direction,
-    gate: &GateResult,
-    judgment: Judgment,
-) -> Verdict {
-    if !baseline.is_valid(judgment) {
-        return Verdict::Invalid;
+pub fn decide(     baseline: BaselineStats,     candidate: f64,     direction: Direction,
+    gate: &GateResult,     judgment: Judgment, ) -> Verdict { if !baseline.is_valid(judgment) { return Verdict::Invalid;
     }
-    if gate.status == GateStatus::Fail {
-        return Verdict::RejectGate;
-    }
+    if gate.status == GateStatus::Fail { return Verdict::RejectGate; }
     let threshold = (judgment.min_effect * baseline.median.abs()).max(3.0 * baseline.mad);
-    if improvement(baseline, candidate, direction) > threshold {
-        Verdict::Keep
-    } else {
-        Verdict::RejectMetric
-    }
-}
-
+    if improvement(baseline, candidate, direction) > threshold { Verdict::Keep } else { Verdict::RejectMetric } }
 #[cfg(test)]
 mod tests {
     use super::*;

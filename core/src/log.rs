@@ -1,53 +1,34 @@
 //! Append-only JSONL event log. State is always derived by folding the log.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-
 use crate::event::Event;
 use crate::fold;
 use crate::state::State;
 use crate::Result;
-
 /// Append one event as a single JSON line and flush it to disk.
-pub fn append(path: &Path, event: &Event) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+pub fn append(path: &Path, event: &Event) -> Result<()> { if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?; }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     serde_json::to_writer(&mut file, event)?;
     file.write_all(b"\n")?;
     file.flush()?;
     file.sync_data()?;
-    Ok(())
-}
-
+    Ok(()) }
 /// Read every event in order. A malformed line reports its 1-based line number.
-pub fn load(path: &Path) -> Result<Vec<Event>> {
-    let file = File::open(path)?;
+pub fn load(path: &Path) -> Result<Vec<Event>> { let file = File::open(path)?;
     let reader = BufReader::new(file);
     let mut events = Vec::new();
-    for (index, line) in reader.lines().enumerate() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
+    for (index, line) in reader.lines().enumerate() { let line = line?;
+        if line.trim().is_empty() { continue; }
         let event = serde_json::from_str(&line)
             .map_err(|error| crate::Error::Schema(format!("event log line {}: {error}", index + 1)))?;
-        events.push(event);
-    }
-    Ok(events)
-}
-
+        events.push(event); }
+    Ok(events) }
 /// Derive state by folding the log. Fails if the log contains an illegal transition.
-pub fn load_state(path: &Path) -> Result<State> {
-    let mut state = State::default();
-    for event in load(path)? {
-        fold::apply(&mut state, &event)?;
-    }
-    Ok(state)
-}
-
+pub fn load_state(path: &Path) -> Result<State> { let mut state = State::default();
+    for event in load(path)? { fold::apply(&mut state, &event)?; }
+    Ok(state) }
 #[cfg(test)]
 mod tests {
     use super::*;

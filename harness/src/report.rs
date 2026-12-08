@@ -1,154 +1,77 @@
 //! The status summary (harness-design.md 8.3 "status"): budget left, frontier, and the candidates
 //! of the current generation in proposal order. Read-only over the state.
-
 use std::path::Path;
-
 use harness_core::state::{Candidate, Generation, GenerationStatus, TransformClass};
 use serde::Serialize;
 use time::OffsetDateTime;
-
 use crate::{lab::Lab, rules, spec::ObjectiveSpec, spec::Spec};
-
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Report {
-    /// The open generation, or the latest closed one once the lab stopped.
+pub struct Report { /// The open generation, or the latest closed one once the lab stopped.
     pub generation: Option<GenerationReport>,
     /// Why the generation must close, when a stop rule fired (harness-design.md 7).
-    pub stop_reason: Option<String>,
-    /// The raw state, for anything the summary leaves out.
-    pub state: harness_core::state::State,
-}
-
+    pub stop_reason: Option<String>, /// The raw state, for anything the summary leaves out.
+    pub state: harness_core::state::State, }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GenerationReport {
-    pub id: String,
-    pub status: GenerationStatus,
-    pub class: TransformClass,
-    pub base_commit: String,
-    pub close_reason: Option<String>,
-    /// The candidate a new proposal should build on, with its commit.
-    pub frontier: Option<CandidateReport>,
-    pub budget: BudgetReport,
-    pub candidates: Vec<CandidateReport>,
+pub struct GenerationReport { pub id: String,     pub status: GenerationStatus,     pub class: TransformClass,
+    pub base_commit: String,     pub close_reason: Option<String>,     pub refusals: u32,
+    pub last_refusal: Option<String>, /// The candidate a new proposal should build on, with its commit.
+    pub frontier: Option<CandidateReport>,     pub budget: BudgetReport, pub candidates: Vec<CandidateReport>,
     /// Candidates in `revise`: a gate failure with revisions left (harness-design.md 4).
-    pub awaiting_revision: Vec<CandidateReport>,
-}
-
+    pub awaiting_revision: Vec<CandidateReport>, }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BudgetReport {
-    pub iterations: UsedMax,
-    pub seconds: UsedMax,
-    pub revision_cap: u32,
+pub struct BudgetReport { pub iterations: UsedMax,     pub seconds: UsedMax,     pub revision_cap: u32,
     /// Zero until a proposer reports token use (harness-design.md 10, I2).
-    pub tokens: UsedMax,
-}
-
+    pub tokens: UsedMax, }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UsedMax {
-    pub used: u64,
-    pub max: u64,
-}
-
+pub struct UsedMax { pub used: u64,     pub max: u64, }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CandidateReport {
-    pub seq: u32,
-    pub id: String,
-    pub status: String,
-    pub commit: String,
-    pub revises: Option<String>,
-    pub metrics: Vec<harness_core::result::Metric>,
-    pub gate: Option<harness_core::result::GateResult>,
-}
-
-pub fn report(lab_root: &Path) -> harness_core::Result<Report> {
-    let lab = Lab::new(lab_root);
+pub struct CandidateReport { pub seq: u32,     pub id: String,     pub status: String,     pub commit: String,
+    pub revises: Option<String>,     pub metrics: Vec<harness_core::result::Metric>,
+    pub gate: Option<harness_core::result::GateResult>, }
+pub fn report(lab_root: &Path) -> harness_core::Result<Report> { let lab = Lab::new(lab_root);
     let state = lab.state()?;
     // The lab's own copy of the spec carries the target rule; without it the budget and stall
     // rules alone decide.
     let objective = Spec::load(&lab.spec()).ok().map(|(spec, _)| spec.objective);
-    Ok(report_of_with(&state, objective.as_ref(), OffsetDateTime::now_utc()))
-}
-
-pub fn report_of(state: &harness_core::state::State, now: OffsetDateTime) -> Report {
-    report_of_with(state, None, now)
-}
-
-fn report_of_with(
-    state: &harness_core::state::State,
-    objective: Option<&ObjectiveSpec>,
-    now: OffsetDateTime,
-) -> Report {
-    let generation = state
-        .current_generation
-        .as_ref()
-        .and_then(|id| state.generations.get(id))
-        .or_else(|| state.generations.values().max_by_key(|generation| generation.opened_at.clone()))
-        .cloned();
-    let stop_reason = generation
-        .as_ref()
-        .filter(|generation| generation.status == GenerationStatus::Open)
+    Ok(report_of_with(&state, objective.as_ref(), OffsetDateTime::now_utc())) }
+pub fn report_of(state: &harness_core::state::State, now: OffsetDateTime) -> Report { report_of_with(state, None, now) }
+fn report_of_with(     state: &harness_core::state::State,     objective: Option<&ObjectiveSpec>,
+    now: OffsetDateTime, ) -> Report {
+    let generation = state .current_generation .as_ref() .and_then(|id| state.generations.get(id))
+        .or_else(|| state.generations.values().max_by_key(|generation| generation.opened_at.clone())) .cloned();
+    let stop_reason = generation .as_ref() .filter(|generation| generation.status == GenerationStatus::Open)
         .and_then(|generation| rules::stop_reason(state, &generation.id, now, objective))
         .map(|reason| format!("{reason:?}"));
     let generation = generation.map(|generation| generation_report(state, &generation, now));
-    Report { generation, stop_reason, state: state.clone() }
-}
-
-fn generation_report(
-    state: &harness_core::state::State,
-    generation: &Generation,
-    now: OffsetDateTime,
-) -> GenerationReport {
+    Report { generation, stop_reason, state: state.clone() } }
+fn generation_report(     state: &harness_core::state::State,     generation: &Generation,
+    now: OffsetDateTime, ) -> GenerationReport {
     let candidates: Vec<Candidate> = state.candidates_of(&generation.id).into_iter().cloned().collect();
-    let frontier = state
-        .frontier
-        .as_ref()
-        .and_then(|id| candidates.iter().find(|candidate| &candidate.id == id))
-        .map(CandidateReport::from);
+    let frontier = state .frontier .as_ref()
+        .and_then(|id| candidates.iter().find(|candidate| &candidate.id == id)) .map(CandidateReport::from);
     // What still awaits a revision: the candidates `propose` and `revise` would continue from.
     // A candidate a later candidate revises is no longer waiting.
-    let awaiting_revision = crate::operations::awaiting_revision(state, &generation.id)
-        .into_iter()
-        .map(CandidateReport::from)
-        .collect();
+    let awaiting_revision = crate::operations::awaiting_revision(state, &generation.id) .into_iter()
+        .map(CandidateReport::from) .collect();
     let budget = &generation.budget;
     let (iterations, seconds) = rules::budget_used(state, generation, now);
-    GenerationReport {
-        id: generation.id.clone(),
-        status: generation.status,
-        class: generation.class,
+    GenerationReport { id: generation.id.clone(),         status: generation.status,         class: generation.class,
         base_commit: generation.base_commit.clone(),
-        close_reason: generation.close_reason.map(|reason| format!("{reason:?}")),
-        frontier,
-        budget: BudgetReport {
+        close_reason: generation.close_reason.map(crate::worker::word),         refusals: generation.refusals,
+        last_refusal: generation.last_refusal.clone(),         frontier,         budget: BudgetReport {
             iterations: UsedMax { used: iterations as u64, max: budget.max_iterations as u64 },
-            seconds: UsedMax { used: seconds, max: budget.max_seconds },
-            revision_cap: budget.revision_cap,
-            tokens: UsedMax { used: 0, max: budget.max_tokens },
-        },
-        candidates: candidates.iter().map(CandidateReport::from).collect(),
-        awaiting_revision,
-    }
-}
-
-impl From<&Candidate> for CandidateReport {
-    fn from(candidate: &Candidate) -> Self {
-        Self {
-            seq: candidate.seq,
-            id: candidate.id.clone(),
-            status: format!("{:?}", candidate.status),
-            commit: candidate.commit.clone(),
-            revises: candidate.revises.clone(),
-            metrics: candidate.metrics.clone(),
-            gate: candidate.gate.clone(),
-        }
-    }
-}
-
+            seconds: UsedMax { used: seconds, max: budget.max_seconds }, revision_cap: budget.revision_cap,
+            tokens: UsedMax { used: 0, max: budget.max_tokens },         },
+        candidates: candidates.iter().map(CandidateReport::from).collect(),         awaiting_revision,     } }
+impl From<&Candidate> for CandidateReport { fn from(candidate: &Candidate) -> Self { Self {
+            seq: candidate.seq,             id: candidate.id.clone(), status: format!("{:?}", candidate.status),
+            commit: candidate.commit.clone(),             revises: candidate.revises.clone(),
+            metrics: candidate.metrics.clone(),             gate: candidate.gate.clone(),         } } }
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +90,8 @@ mod tests {
             budget: Budget { max_iterations, ..Budget::default() },
             scope: Scope::default(),
             close_reason: None,
+            refusals: 0,
+            last_refusal: None,
             opened_at: OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
                 .unwrap(),
@@ -226,7 +151,7 @@ mod tests {
         state.current_generation = None;
         let report = report_of(&state, OffsetDateTime::now_utc());
         assert_eq!(report.stop_reason, None);
-        assert_eq!(report.generation.unwrap().close_reason, Some("Stalled".into()));
+        assert_eq!(report.generation.unwrap().close_reason, Some("stalled".into()));
 
         // No generation at all is an empty summary, not an error.
         assert!(report_of(&State::default(), OffsetDateTime::now_utc()).generation.is_none());

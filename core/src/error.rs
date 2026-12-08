@@ -1,5 +1,4 @@
 use thiserror::Error;
-
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("io: {0}")]
@@ -13,7 +12,5 @@ pub enum Error {
     #[error("state: {0}")]
     State(String),
     #[error("runner: {0}")]
-    Runner(String),
-}
-
+    Runner(String), }
 pub type Result<T> = std::result::Result<T, Error>;

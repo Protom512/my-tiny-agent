@@ -1,12 +1,10 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-
 use harness_core::blob::BlobStore;
 use harness_core::result::{GateResult, GateStatus};
 use harness_core::{Error, Result};
 use serde::Deserialize;
 use uuid::Uuid;
-
 use crate::cli::{parse_args, print_json, usage_error};
 use crate::git;
 use crate::measure::{self, BaselineOutcome};
@@ -14,82 +12,41 @@ use crate::operations;
 use crate::oracle;
 use crate::spec::{ProposerSpec, Spec};
 use crate::worker;
-
 const BASE_REPS: u32 = 5;
 const GATE_RESULT_FILE: &str = "start-gate-result.json";
-
-struct Verification {
-    base: f64,
-    gate: GateResult,
-}
-
+struct Verification { base: f64,     gate: GateResult, }
 #[derive(Deserialize)]
-struct GateFile {
-    gate: GateResult,
-}
-
+struct GateFile { gate: GateResult, }
 pub fn command(args: &[String]) -> Result<ExitCode> {
     let parsed = match parse_args(args, &["--subject", "--request", "--out", "--agent"], &["--approve"]) {
-        Ok(parsed) => parsed,
-        Err(message) => return usage(&message),
-    };
-    let subject = match parsed.value("--subject") {
-        Some(subject) => PathBuf::from(subject),
-        None => return usage("harness start needs --subject <repo>"),
-    };
-    let request_path = match parsed.value("--request") {
-        Some(request) => PathBuf::from(request),
-        None => return usage("harness start needs --request <file>"),
-    };
+        Ok(parsed) => parsed,         Err(message) => return Ok(usage_error(&message)),     };
+    let subject = match parsed.value("--subject") { Some(subject) => PathBuf::from(subject),
+        None => return Ok(usage_error("harness start needs --subject <repo>")), };
+    let request_path = match parsed.value("--request") { Some(request) => PathBuf::from(request),
+        None => return Ok(usage_error("harness start needs --request <file>")), };
     let out = match parsed.value("--out") {
         Some(out) => std::path::absolute(out).unwrap_or_else(|_| PathBuf::from(out)),
-        None => return usage("harness start needs --out <dir>"),
-    };
+        None => return Ok(usage_error("harness start needs --out <dir>")), };
     let agent_path = parsed.value("--agent").map(PathBuf::from);
     let approve = parsed.given("--approve");
-
-    let request = std::fs::read_to_string(&request_path).map_err(|error| {
-        Error::Runner(format!("cannot read the request file {}: {error}", request_path.display()))
-    })?;
-
-    let head = match git::head(&subject) {
-        Ok(head) => head,
-        Err(_) => {
-            return Err(Error::Runner(format!(
-                "the subject {} is no git repository with commits; make an initial commit first",
-                subject.display()
-            )))
-        }
-    };
-    match git::changes(&subject) {
-        Ok(list) if !list.is_empty() => {
-            return Err(Error::Runner(format!(
+    let request = std::fs::read_to_string(&request_path).map_err(|error| { Error::Runner(format!(
+            "request file {} is missing (missing.txt, {error})", request_path.display() )) })?;
+    let head = match git::head(&subject) { Ok(head) => head,         Err(_) => { return Err(Error::Runner(format!(
+                "the subject {} is no git repository with commits; make an initial commit first", subject.display() )))
+        } };
+    match git::changes(&subject) { Ok(list) if !list.is_empty() => { return Err(Error::Runner(format!(
                 "the subject has uncommitted changes ({}); commit them first, the draft is proved on a clean base",
-                list.join(", ")
-            )))
-        }
+                list.join(", ") ))) }
         Ok(_) => {}
-        Err(error) => {
-            return Err(Error::Runner(format!(
-                "cannot inspect the subject for uncommitted changes: {error}"
-            )))
-        }
-    }
-    if inside(&out, &subject) && !ignored(&subject, &out) {
-        return Err(Error::Runner(format!(
+        Err(error) => { return Err(Error::Runner(format!( "cannot inspect the subject for uncommitted changes: {error}"
+            ))) } }
+    if inside(&out, &subject) && !ignored(&subject, &out) { return Err(Error::Runner(format!(
             "the output directory {} lies inside the subject and is not ignored; pass --out outside the subject or ignore the directory",
-            out.display()
-        )));
-    }
-
+            out.display() ))); }
     let reused = out.join("spec.json").is_file() && out.join("task.md").is_file();
     let mut agent_summary = serde_json::json!({ "reused": true });
-    if !reused {
-        let agent = load_agent(agent_path.as_deref())?;
-        agent_summary = serde_json::json!({
-            "command": agent.command,
-            "timeoutSec": agent.timeout_sec,
-        });
+    if !reused { let agent = load_agent(agent_path.as_deref())?;
+        agent_summary = serde_json::json!({ "command": agent.command, "timeoutSec": agent.timeout_sec, });
         let prompt = prompt(&subject, &head, &out, &request);
         std::fs::create_dir_all(&out)
             .map_err(|error| Error::Runner(format!("cannot create {}: {error}", out.display())))?;
@@ -97,278 +54,135 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
             .map_err(|error| Error::Runner(format!("cannot write prompt.md: {error}")))?;
         let run = worker::run(&agent, &out, prompt.as_bytes())?;
         if run.timed_out {
-            return Err(Error::Runner(format!("the drafting agent timed out after {}s", agent.timeout_sec)));
-        }
-        if run.exit_code != Some(0) {
-            let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-            return Err(Error::Runner(format!("the drafting agent exited with code {:?}: {}", run.exit_code, stderr)));
-        }
-        if let Ok(list) = git::changes(&subject) {
-            if !list.is_empty() {
-                return Err(Error::Runner(format!(
+            return Err(Error::Runner(format!("the drafting agent timed out after {}s", agent.timeout_sec))); }
+        if run.exit_code != Some(0) { let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+            return Err(Error::Runner(format!("the drafting agent exited with code {:?}: {}", run.exit_code, stderr))); }
+        if let Ok(list) = git::changes(&subject) { if !list.is_empty() { return Err(Error::Runner(format!(
                     "the drafting agent edited the subject ({}); it may write only into the output directory",
-                    list.join(", ")
-                )));
-            }
-        }
-    }
-
+                    list.join(", ") ))); } } }
     let (mut spec, _) = Spec::load(&out.join("spec.json"))
         .map_err(|error| Error::Runner(format!("cannot read the drafted spec.json: {error}")))?;
     let proven = prove(&mut spec, &subject, &head, &out).map_err(Error::Runner)?;
-
-    if approve {
-        operations::init(&out.join("spec.json"), &out, &subject)?;
-    }
-
-    let mut files: Vec<String> = match std::fs::read_dir(&out) {
-        Ok(entries) => entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name != "prompt.md")
-            .collect(),
-        Err(error) => return Err(Error::Runner(format!("cannot list the output directory: {error}"))),
-    };
+    if approve { operations::init(&out.join("spec.json"), &out, &subject)?; }
+    let mut files: Vec<String> = std::fs::read_dir(&out)
+        .map_err(|error| Error::Runner(format!("cannot list the output directory: {error}")))?
+        .filter_map(|entry| entry.ok()) .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name != "prompt.md") .collect();
     files.sort();
-
     let scope = editable_scope(&spec);
     let needs = vec![
-        format!("the measured base of {} is {}", spec.objective.metric, proven.base),
-        format!(
+        format!("the measured base of {} is {}", spec.objective.metric, proven.base), format!(
             "the gate {} and refused mutant.patch",
-            if proven.gate.status == GateStatus::Pass { "passed on the base" } else { "failed on the base" }
-        ),
+            if proven.gate.status == GateStatus::Pass { "passed on the base" } else { "failed on the base" } ),
         "task.md carries the committing rule: Do not commit and do not stage".to_string(),
-        format!("the editable scope of the draft: {scope:?}"),
-    ];
-    let report = serde_json::json!({
-        "lab": out.display().to_string(),
+        format!("the editable scope of the draft: {scope:?}"), ];
+    let report = serde_json::json!({ "lab": out.display().to_string(),
         "metric": { "name": spec.objective.metric, "baseValue": proven.base, "reps": spec.objective.reps },
-        "gate": proven.gate,
-        "files": files,
-        "agent": agent_summary,
-        "needsApproval": needs,
-    });
+        "gate": proven.gate, "files": files, "agent": agent_summary, "needsApproval": needs, });
     print_json(&report)?;
-    eprintln!(
-        "drafted {} for {} at {}; the base {} is {}; the gate passed on the base and refused mutant.patch{}",
+    eprintln!( "drafted {} for {} at {}; the base {} is {}; the gate passed on the base and refused mutant.patch{}",
         out.display(), subject.display(), head, spec.objective.metric, proven.base,
-        if approve { "; the generation is open" } else { "" }
-    );
-    Ok(ExitCode::SUCCESS)
-}
-
-fn usage(message: &str) -> Result<ExitCode> {
-    Ok(usage_error(message))
-}
-
-fn load_agent(agent_path: Option<&Path>) -> Result<ProposerSpec> {
-    let agent_path =
+        if approve { "; the generation is open" } else { "" } );
+    Ok(ExitCode::SUCCESS) }
+fn load_agent(agent_path: Option<&Path>) -> Result<ProposerSpec> { let agent_path =
         agent_path.ok_or_else(|| Error::Runner("harness start needs --agent <agent.json>".into()))?;
     let bytes = std::fs::read(agent_path)
         .map_err(|error| Error::Runner(format!("cannot read the agent file {}: {error}", agent_path.display())))?;
     serde_json::from_slice(&bytes)
-        .map_err(|error| Error::Runner(format!("{} is not a proposer JSON: {error}", agent_path.display())))
-}
-
+        .map_err(|error| Error::Runner(format!("{} is not a proposer JSON: {error}", agent_path.display()))) }
 fn prove(spec: &mut Spec, subject: &Path, head: &str, out: &Path) -> std::result::Result<Verification, String> {
-    for env in [&mut spec.oracle.env, &mut spec.gate.env] {
-        env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into());
-    }
-    if spec.generation.base_commit != head {
-        return Err(format!(
+    for env in [&mut spec.oracle.env, &mut spec.gate.env] { env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into()); }
+    if spec.generation.base_commit != head { return Err(format!(
             "spec.json is drafted for commit {} but the subject is at {} (baseCommit)",
-            spec.generation.base_commit, head
-        ));
-    }
+            spec.generation.base_commit, head )); }
     for (label, command) in [("oracle", &spec.oracle.command), ("gate", &spec.gate.command)] {
-        if let Some(script) = stray_script(command, out) {
-            return Err(format!(
+        if let Some(script) = stray_script(command, out) { return Err(format!(
                 "the {label} command runs {} from outside the output directory {}",
-                script.display(),
-                out.display()
-            ));
-        }
-    }
+                script.display(),                 out.display() )); } }
     let task = std::fs::read_to_string(out.join("task.md"))
         .map_err(|error| format!("cannot read the drafted task.md: {error}"))?;
     let task = task.to_lowercase();
     if !(task.contains("do not commit") && task.contains("do not stage")) {
-        return Err("task.md does not carry the committing rule (do not commit and do not stage)".into());
-    }
+        return Err("task.md does not carry the committing rule (do not commit and do not stage)".into()); }
     let scope = editable_scope(spec);
     if !scope.is_empty() && !scope.iter().any(|dir| task.contains(&dir.replace('\\', "/").to_lowercase())) {
-        return Err(format!("task.md does not name the editable scope {scope:?} (you may edit only)"));
-    }
-
+        return Err(format!("task.md does not name the editable scope {scope:?} (you may edit only)")); }
     let temp = std::env::temp_dir().join(format!("harness-start-{}", Uuid::new_v4().simple()));
     let proven = prove_at(spec, subject, head, out, &temp);
     let _ = std::fs::remove_dir_all(&temp);
-    proven
-}
-
+    proven }
 fn prove_at(spec: &mut Spec, subject: &Path, head: &str, out: &Path, temp: &Path) -> std::result::Result<Verification, String> {
     git::clone_at(subject, temp, head).map_err(|error| {
-        format!("cannot check the subject out at {head} into a temporary directory: {error}")
-    })?;
+        format!("cannot check the subject out at {head} into a temporary directory: {error}") })?;
     let blobs = BlobStore::new(temp.join("blobs"));
     let reported_reps = spec.objective.reps;
     spec.objective.reps = BASE_REPS;
-    let measured = match measure::baseline(spec, temp, &blobs) {
-        Ok(BaselineOutcome::Measured(measured)) => measured,
+    let measured = match measure::baseline(spec, temp, &blobs) { Ok(BaselineOutcome::Measured(measured)) => measured,
         Ok(BaselineOutcome::Crash { reason, .. }) => return Err(format!("the oracle crashed: {reason}")),
-        Ok(BaselineOutcome::Invalid { reason, .. }) => {
-            return Err(format!("the oracle is invalid: {reason}"))
-        }
-        Err(error) => return Err(error.to_string()),
-    };
+        Ok(BaselineOutcome::Invalid { reason, .. }) => { return Err(format!("the oracle is invalid: {reason}")) }
+        Err(error) => return Err(error.to_string()),     };
     spec.objective.reps = reported_reps;
-
     let name = &spec.objective.metric;
-    let metric = measured
-        .metrics
-        .iter()
-        .find(|metric| &metric.name == name)
+    let metric = measured .metrics .iter() .find(|metric| &metric.name == name)
         .ok_or_else(|| format!("the oracle is invalid: {name} is missing from its output"))?;
     let range = measured.range.get(name).copied().unwrap_or(0.0);
-    let spread = if metric.value.abs() <= f64::EPSILON {
-        if range == 0.0 {
-            0.0
-        } else {
-            f64::INFINITY
-        }
-    } else {
-        range / metric.value.abs()
-    };
-    if spread > spec.objective.max_relative_spread {
-        return Err(format!(
+    let spread = if metric.value.abs() <= f64::EPSILON { if range == 0.0 { 0.0 } else { f64::INFINITY } } else {
+        range / metric.value.abs() };
+    if spread > spec.objective.max_relative_spread { return Err(format!(
             "the oracle is invalid: the relative spread of {name} is {spread:.3}, above the limit {}; the base is not stable",
-            spec.objective.max_relative_spread
-        ));
-    }
-
+            spec.objective.max_relative_spread )); }
     let gate = gate_result(spec, temp)?;
     if gate.status != GateStatus::Pass {
-        return Err(format!("the gate fails on the base: {}", gate.failures.join("; ")));
-    }
+        return Err(format!("the gate fails on the base: {}", gate.failures.join("; "))); }
     mutant_refused(spec, out, temp)?;
-    Ok(Verification { base: metric.value, gate })
-}
-
+    Ok(Verification { base: metric.value, gate }) }
 fn gate_result(spec: &Spec, work: &Path) -> std::result::Result<GateResult, String> {
     let file = work.join(".git").join(GATE_RESULT_FILE);
     let entry = oracle::run_entry(&spec.gate.command, &spec.gate.env, spec.oracle.network, spec.gate.timeout_sec, work, &file)
         .map_err(|error| format!("the gate crashed: {error}"))?;
-    if entry.run.timed_out {
-        return Err(format!("the gate timed out after {}s", spec.gate.timeout_sec));
-    }
-    if entry.run.exit_code != Some(0) {
-        return Err(format!(
-            "the gate exited with code {:?}: {}",
-            entry.run.exit_code,
-            String::from_utf8_lossy(&entry.run.stderr).trim()
-        ));
-    }
-    let bytes = entry
-        .result
-        .as_deref()
+    if entry.run.timed_out { return Err(format!("the gate timed out after {}s", spec.gate.timeout_sec)); }
+    if entry.run.exit_code != Some(0) { return Err(format!( "the gate exited with code {:?}: {}",
+            entry.run.exit_code,             String::from_utf8_lossy(&entry.run.stderr).trim() )); }
+    let bytes = entry .result .as_deref()
         .ok_or_else(|| "the gate wrote no result file to LAB_RESULT_FILE".to_string())?;
     let parsed: GateFile = serde_json::from_slice(bytes)
         .map_err(|error| format!("the gate result file is not a result JSON: {error}"))?;
-    Ok(parsed.gate)
-}
-
+    Ok(parsed.gate) }
 fn mutant_refused(spec: &Spec, out: &Path, work: &Path) -> std::result::Result<(), String> {    let patch = std::env::current_dir().unwrap_or_default().join(out).join("mutant.patch");
-    if !patch.is_file() {
-        return Err(format!("the draft holds no {} for the gate to prove itself on", patch.display()));
+    if !patch.is_file() { return Err(format!("the draft holds no {} for the gate to prove itself on", patch.display()));
     }
-    let applied = Command::new("git")
-        .arg("-C")
-        .arg(work)
-        .arg("apply")
-        .arg("--whitespace=nowarn")
-        .arg(&patch)
-        .output()
-        .map_err(|error| format!("{} could not be applied: {error}", patch.display()))?;
-    if !applied.status.success() {
-        let stderr = String::from_utf8_lossy(&applied.stderr).trim().to_string();
-        return Err(format!("{} does not apply: {}", patch.display(), stderr));
-    }
+    let applied = Command::new("git") .arg("-C") .arg(work) .arg("apply") .arg("--whitespace=nowarn")
+        .arg(&patch) .output() .map_err(|error| format!("{} could not be applied: {error}", patch.display()))?;
+    if !applied.status.success() { let stderr = String::from_utf8_lossy(&applied.stderr).trim().to_string();
+        return Err(format!("{} does not apply: {}", patch.display(), stderr)); }
     let gate = gate_result(spec, work)?;
     if gate.status != GateStatus::Fail {
-        return Err(format!("the gate accepts {}; a gate that passes a mutant proves nothing", patch.display()));
-    }
-    Ok(())
-}
-
+        return Err(format!("the gate accepts {}; a gate that passes a mutant proves nothing", patch.display())); }
+    Ok(()) }
 fn stray_script(command: &[String], out: &Path) -> Option<PathBuf> {
-    command
-        .iter()
-        .skip(1)
-        .map(|arg| out.join(arg))
-        .find(|path| path.is_file())
-        .filter(|path| !canon(path).starts_with(&canon(out)))
-}
-
-fn editable_scope(spec: &Spec) -> &[String] {
-    if spec.generation.scope.current.is_empty() {
-        &spec.generation.scope.universe
-    } else {
-        &spec.generation.scope.current
-    }
-}
-
-fn inside(path: &Path, root: &Path) -> bool {
-    path.strip_prefix(root).is_ok()
-}
-
-fn ignored(subject: &Path, out: &Path) -> bool {
-    let path = out.to_string_lossy().replace('\\', "/");
-    Command::new("git")
-        .arg("-C")
-        .arg(subject)
-        .arg("check-ignore")
-        .arg("--quiet")
-        .arg(format!("{path}/"))
-        .output()
-        .map(|output| output.status.code() == Some(0))
-        .unwrap_or(false)
-}
-
-fn canon(path: &Path) -> String {
-    path.canonicalize().unwrap_or_else(|_| path.into()).display().to_string()
-}
-
-fn listing(root: &Path) -> Vec<String> {
-    let mut paths = Vec::new();
+    command .iter() .skip(1) .map(|arg| out.join(arg)) .find(|path| path.is_file())
+        .filter(|path| !canon(path).starts_with(&canon(out))) }
+fn editable_scope(spec: &Spec) -> &[String] { if spec.generation.scope.current.is_empty() {
+        &spec.generation.scope.universe } else { &spec.generation.scope.current } }
+fn inside(path: &Path, root: &Path) -> bool { path.strip_prefix(root).is_ok() }
+fn ignored(subject: &Path, out: &Path) -> bool { let path = out.to_string_lossy().replace('\\', "/");
+    Command::new("git") .arg("-C") .arg(subject) .arg("check-ignore") .arg("--quiet") .arg(format!("{path}/"))
+        .output() .map(|output| output.status.code() == Some(0)) .unwrap_or(false) }
+fn canon(path: &Path) -> String { path.canonicalize().unwrap_or_else(|_| path.into()).display().to_string() }
+fn listing(root: &Path) -> Vec<String> { let mut paths = Vec::new();
     walk(root, root, &mut paths);
     paths.sort();
-    paths
-}
-
-fn walk(root: &Path, dir: &Path, paths: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.filter_map(|entry| entry.ok()) {
-        let path = entry.path();
-        if path.ends_with(".git") {
-            continue;
-        }
+    paths }
+fn walk(root: &Path, dir: &Path, paths: &mut Vec<String>) { let Ok(entries) = std::fs::read_dir(dir) else { return; };
+    for entry in entries.filter_map(|entry| entry.ok()) { let path = entry.path();
+        if path.ends_with(".git") { continue; }
         let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
         paths.push(relative);
-        if path.is_dir() {
-            walk(root, &path, paths);
-        }
-    }
-}
-
-fn prompt(subject: &Path, head: &str, out: &Path, request: &str) -> String {
-    let mut prompt = format!(
+        if path.is_dir() { walk(root, &path, paths); } } }
+fn prompt(subject: &Path, head: &str, out: &Path, request: &str) -> String { let mut prompt = format!(
         "You are a drafting agent. Write into your working directory {} the files \
          spec.json, task.md, oracle.py, gate.py, and mutant.patch.\n\n",
-        out.display()
-    );
+        out.display() );
     prompt.push_str(&format!("subject: {}\nhead: {head}\n\n", canon(subject)));
     prompt.push_str("Contract of the files:\n");
     prompt.push_str("- spec.json is a lab spec: {\"schemaVersion\": 1, \"generation\": {class, baseCommit, budget, scope}, \"objective\": {metric, direction, reps, minEffect, maxRelativeSpread}, \"oracle\": {command, timeoutSec, env, network}, \"gate\": {command, timeoutSec, env}, \"proposer\": {command, timeoutSec, env}}.\n");
@@ -377,14 +191,9 @@ fn prompt(subject: &Path, head: &str, out: &Path, request: &str) -> String {
     prompt.push_str("- task.md briefs the worker of the lab; it names the editable scope of the spec (for example: You may edit only: src) and carries the committing rule: Do not commit and do not stage. The harness commits for you.\n\n");
     prompt.push_str("Rules: work only in the output directory; never touch the subject repository.\n\n");
     prompt.push_str("The subject, at the head commit, checked out:\n");
-    for path in listing(subject) {
-        prompt.push_str(&path);
-        prompt.push('\n');
-    }
+    for path in listing(subject) { prompt.push_str(&path);
+        prompt.push('\n'); }
     prompt.push_str("\nThe request, word for word:\n");
     prompt.push_str(request);
-    if !request.ends_with('\n') {
-        prompt.push('\n');
-    }
-    prompt
-}
+    if !request.ends_with('\n') { prompt.push('\n'); }
+    prompt }

@@ -1,33 +1,21 @@
 //! Lab operations: open a generation, measure a baseline, evaluate a candidate, promote a keeper.
-
 use std::path::{Path, PathBuf};
-
-use harness_core::event::{
-    BaselineMeasured, CandidateMeasured, CandidateProposed, CandidateVerdict, Event, EventBody,
-    GenerationClosed, GenerationOpened,
-};
+use harness_core::event::{ BaselineMeasured, CandidateMeasured, CandidateProposed, CandidateVerdict, Event, EventBody,
+    GenerationClosed, GenerationOpened, ProposalRefused, };
 use harness_core::hash;
 use harness_core::judge::{self, BaselineStats, Judgment};
 use harness_core::result::{GateStatus, Metric};
-use harness_core::state::{
-    Candidate, CandidateStatus, CloseReason, Generation, State, TransformClass, Verdict,
-};
+use harness_core::state::{ Candidate, CandidateStatus, CloseReason, Generation, State, TransformClass, Verdict, };
 use harness_core::{Error, Result};
 use uuid::Uuid;
-
 use crate::git;
 use crate::lab::Lab;
 use crate::measure::{self, BaselineOutcome, Outcome};
 use crate::rules;
 use crate::spec::{Network, ObjectiveSpec, Spec};
 use time::OffsetDateTime;
-
 #[derive(Debug)]
-pub struct Opened {
-    pub generation: String,
-    pub base: String,
-}
-
+pub struct Opened { pub generation: String,     pub base: String, }
 /// Clone the subject at the spec's base commit, open a generation, and measure epoch zero.
 /// A lab whose generations are all closed opens its next generation here (harness-design.md 8.3 再開).
 pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened> {
@@ -36,136 +24,70 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
     verify_commit(subject, &spec.generation.base_commit)?;
     std::fs::create_dir_all(lab.root())?;
     let mut state = lab.state()?;
-    if let Some(open) = state.current_generation.clone() {
-        return Err(Error::State(format!(
-            "generation {open} is still open; promote or close it before opening a new one"
-        )));
-    }
+    if let Some(open) = state.current_generation.clone() { return Err(Error::State(format!(
+            "generation {open} is still open; promote or close it before opening a new one" ))); }
     // Code left behind by a generation closed before archiving existed belongs to the latest one.
     if lab.work().exists() {
-        let latest = state
-            .generations
-            .values()
-            .max_by_key(|generation| generation.opened_at.clone())
+        let latest = state .generations .values() .max_by_key(|generation| generation.opened_at.clone())
             .ok_or_else(|| {
-                Error::Runner(format!("{} belongs to no generation; remove it first", lab.work().display()))
-            })?;
-        archive(&lab, &latest.id)?;
-    }
-    if spec_path != lab.spec() {
-        std::fs::copy(spec_path, lab.spec())?;
-    }
+                Error::Runner(format!("{} belongs to no generation; remove it first", lab.work().display())) })?;
+        archive(&lab, &latest.id)?; }
+    if spec_path != lab.spec() { std::fs::copy(spec_path, lab.spec())?; }
     git::clone_at(subject, &lab.work(), &spec.generation.base_commit)?;
-
     // Epoch zero is measured before anything is recorded: a baseline that crashes, is invalid,
     // or already meets `objective.target` leaves no open generation behind, so the same lab
     // directory can be opened again with a different target (harness-design.md 7).
     let measured = match measure::baseline(&spec, &lab.work(), &lab.blobs())? {
-        BaselineOutcome::Measured(measured) => measured,
-        BaselineOutcome::Crash { reason, .. } => {
-            return Err(Error::Runner(format!("baseline crashed: {reason}")));
-        }
-        BaselineOutcome::Invalid { reason, .. } => {
-            return Err(Error::Runner(format!("baseline invalid: {reason}")));
-        }
+        BaselineOutcome::Measured(measured) => measured,         BaselineOutcome::Crash { reason, .. } => {
+            return Err(Error::Runner(format!("baseline crashed: {reason}"))); }
+        BaselineOutcome::Invalid { reason, .. } => { return Err(Error::Runner(format!("baseline invalid: {reason}"))); }
     };
     if let Some(target) = spec.objective.target {
-        let value = measured
-            .metrics
-            .iter()
-            .find(|metric| metric.name == spec.objective.metric)
+        let value = measured .metrics .iter() .find(|metric| metric.name == spec.objective.metric)
             .map(|metric| metric.value);
         if value.is_some_and(|value| rules::reaches(value, target, spec.objective.direction)) {
             // Nothing was recorded: undo the clone so the lab is ready for another `init`.
             std::fs::remove_dir_all(lab.work())?;
-            return Err(Error::Runner(format!(
-                "baseline {} already meets objective.target {}",
-                value.unwrap(),
-                target
-            )));
-        }
-    }
-
+            return Err(Error::Runner(format!( "baseline {} already meets objective.target {}",
+                value.unwrap(),                 target ))); } }
     let generation = format!("gen-{}", Uuid::new_v4().simple());
-    lab.append(
-        &mut state,
-        Event::with_generation(
-            Some(generation.clone()),
+    lab.append(         &mut state,         Event::with_generation(             Some(generation.clone()),
             EventBody::GenerationOpened(GenerationOpened {
-                id: generation.clone(),
-                class: spec.generation.class,
-                spec_hash,
+                id: generation.clone(),                 class: spec.generation.class, spec_hash,
                 oracle_hash: hash::hash_parts(&[("oracle", &serde_json::to_vec(&spec.oracle)?)]),
                 gate_hash: hash::hash_parts(&[("gate", &serde_json::to_vec(&spec.gate)?)]),
                 base_commit: spec.generation.base_commit.clone(),
-                budget: spec.generation.budget.clone(),
-                scope: spec.generation.scope.clone(),
-            }),
-        )?,
-    )?;
-    lab.append(
-        &mut state,
-        Event::with_generation(
-            Some(generation.clone()),
-            EventBody::BaselineMeasured(BaselineMeasured {
-                epoch: 0,
-                reps: spec.objective.reps,
-                metrics: measured.metrics,
-                mad: measured.mad,
-                model_state: spec.model_state(),
-            }),
-        )?,
-    )?;
-    Ok(Opened { generation, base: spec.generation.base_commit })
-}
-
+                budget: spec.generation.budget.clone(),                 scope: spec.generation.scope.clone(),
+            }),         )?,     )?;
+    lab.append(         &mut state,         Event::with_generation(             Some(generation.clone()),
+            EventBody::BaselineMeasured(BaselineMeasured { epoch: 0,                 reps: spec.objective.reps,
+                metrics: measured.metrics,                 mad: measured.mad,
+                model_state: spec.model_state(),             }),         )?,     )?;
+    Ok(Opened { generation, base: spec.generation.base_commit }) }
 /// Re-measure the baseline at a new epoch. Old verdicts keep their original epoch.
-pub fn baseline(spec_path: &Path, lab_root: &Path) -> Result<u32> {
-    let (spec, _) = Spec::load(spec_path)?;
+pub fn baseline(spec_path: &Path, lab_root: &Path) -> Result<u32> { let (spec, _) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
     let epoch = generation.baseline_epochs.iter().map(|e| e.epoch).max().map_or(0, |e| e + 1);
     measure_baseline(&spec, &lab, &mut state, epoch)?;
-    Ok(epoch)
-}
-
-fn measure_baseline(spec: &Spec, lab: &Lab, state: &mut State, epoch: u32) -> Result<()> {
-    require_clean_work(lab)?;
+    Ok(epoch) }
+fn measure_baseline(spec: &Spec, lab: &Lab, state: &mut State, epoch: u32) -> Result<()> { require_clean_work(lab)?;
     let blobs = lab.blobs();
     let outcome = measure::baseline(spec, &lab.work(), &blobs)?;
-    match outcome {
-        BaselineOutcome::Measured(measured) => {
-            let generation = open_generation(state)?.id.clone();
-            lab.append(
-                state,
-                Event::with_generation(
-                    Some(generation),
-                    EventBody::BaselineMeasured(BaselineMeasured {
-                        epoch,
-                        reps: spec.objective.reps,
-                        metrics: measured.metrics,
-                        mad: measured.mad,
-                        model_state: spec.model_state(),
-                    }),
-                )?,
-            )?;
-            Ok(())
-        }
+    match outcome { BaselineOutcome::Measured(measured) => { let generation = open_generation(state)?.id.clone();
+            lab.append(                 state,                 Event::with_generation(
+                    Some(generation),                     EventBody::BaselineMeasured(BaselineMeasured {
+                        epoch,                         reps: spec.objective.reps,
+                        metrics: measured.metrics,                         mad: measured.mad,
+                        model_state: spec.model_state(),                     }),                 )?, )?;
+            Ok(()) }
         BaselineOutcome::Crash { reason, .. } => Err(Error::Runner(format!("baseline crashed: {reason}"))),
-        BaselineOutcome::Invalid { reason, .. } => Err(Error::Runner(format!("baseline invalid: {reason}"))),
-    }
-}
-
+        BaselineOutcome::Invalid { reason, .. } => Err(Error::Runner(format!("baseline invalid: {reason}"))), } }
 #[derive(Debug)]
-pub struct Evaluation {
-    pub candidate: String,
-    pub verdict: Verdict,
-    pub reason: Option<String>,
+pub struct Evaluation { pub candidate: String,     pub verdict: Verdict,     pub reason: Option<String>,
     /// Set when a stop rule closed the generation with this verdict (harness-design.md 7).
-    pub closed: Option<CloseReason>,
-}
-
+    pub closed: Option<CloseReason>, }
 /// Measure the given commit, or the current work HEAD when omitted, and record the verdict.
 pub fn evaluate(spec_path: &Path, lab_root: &Path, commit: Option<&str>) -> Result<Evaluation> {
     let (spec, _) = Spec::load(spec_path)?;
@@ -173,104 +95,67 @@ pub fn evaluate(spec_path: &Path, lab_root: &Path, commit: Option<&str>) -> Resu
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
     let link = Link { parent: state.frontier.clone(), revises: None, base: generation.base_commit.clone() };
-    run_candidate(&spec, &lab, &mut state, commit, link, None, true)
-}
-
+    run_candidate(&spec, &lab, &mut state, commit, link, None, true) }
 /// harness-design.md 8.3 "revision を提案": a new candidate whose parent and `revises` are the
 /// candidate waiting in `revise`. Without `revises`, exactly one candidate must await a revision
 /// (in `revise` and not revised yet).
-pub fn revise(
-    spec_path: &Path,
-    lab_root: &Path,
-    commit: Option<&str>,
-    revises: Option<&str>,
-) -> Result<Evaluation> {
-    let (spec, _) = Spec::load(spec_path)?;
+pub fn revise(     spec_path: &Path,     lab_root: &Path,     commit: Option<&str>,     revises: Option<&str>,
+) -> Result<Evaluation> { let (spec, _) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
     let target = match revises {
-        Some(id) => id.to_string(),
-        None => only_pending(&awaiting_revision(&state, &generation.id))?
-            .ok_or_else(|| Error::Runner("no candidate awaits a revision".into()))?
-            .id
-            .clone(),
-    };
-    let target =
-        state.candidates.get(&target).ok_or_else(|| Error::State(format!("unknown candidate {target}")))?;
+        Some(id) => id.to_string(),         None => only_pending(&awaiting_revision(&state, &generation.id))?
+            .ok_or_else(|| Error::Runner("no candidate awaits a revision".into()))? .id .clone(),     };
+    let target = state.candidates.get(&target).ok_or_else(|| Error::State(format!("unknown candidate {target}")))?;
     if target.generation != generation.id {
-        return Err(Error::State(format!("candidate {} belongs to another generation", target.id)));
-    }
-    if target.status != CandidateStatus::Revise {
-        return Err(Error::Runner(format!(
-            "candidate {} is not awaiting a revision (status {:?})",
-            target.id, target.status
-        )));
-    }
-    let link = Link {
-        parent: Some(target.id.clone()),
-        revises: Some(target.id.clone()),
-        base: target.commit.clone(),
-    };
-    run_candidate(&spec, &lab, &mut state, commit, link, None, true)
-}
-
+        return Err(Error::State(format!("candidate {} belongs to another generation", target.id))); }
+    if target.status != CandidateStatus::Revise { return Err(Error::Runner(format!(
+            "candidate {} is not awaiting a revision (status {:?})", target.id, target.status ))); }
+    let link = Link { parent: Some(target.id.clone()),         revises: Some(target.id.clone()),
+        base: target.commit.clone(),     };
+    run_candidate(&spec, &lab, &mut state, commit, link, None, true) }
 /// What `harness propose` records and prints: the candidate plus its commit and prompt.
 #[derive(Debug)]
 pub struct Proposal {
-    pub candidate: String,
-    pub commit: String,
-    pub verdict: Verdict,
-    pub reason: Option<String>,
-    pub closed: Option<CloseReason>,
-    pub prompt: PathBuf,
-}
-
+    pub candidate: String,     pub commit: String,     pub verdict: Verdict,     pub reason: Option<String>,
+    pub closed: Option<CloseReason>,     pub prompt: PathBuf, }
 /// Why `propose` stopped. Its refusals are reported as `harness: <message>`: the whole message,
 /// with no category between (the command's contract). Any other failure keeps the report of the
 /// error it wraps, as the other commands print it.
 #[derive(Debug, thiserror::Error)]
-pub enum ProposeError {
-    /// The spec's proposer block is missing or broken, or the worker failed, timed out, left
+pub enum ProposeError { /// The spec's proposer block is missing or broken, or the worker failed, timed out, left
     /// nothing or edited out of scope: nothing is recorded, the work tree is clean at the parent.
     #[error("{0}")]
-    Refused(String),
-    /// A failure the other commands meet as well: preconditions, git, io, the measurement.
+    Refused(String), /// A failure the other commands meet as well: preconditions, git, io, the measurement.
     #[error(transparent)]
-    Other(#[from] Error),
-}
-
-impl From<std::io::Error> for ProposeError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Other(error.into())
-    }
-}
-
+    Other(#[from] Error), }
+impl From<std::io::Error> for ProposeError { fn from(error: std::io::Error) -> Self { Self::Other(error.into()) } }
 /// harness-design.md 8.3 "candidate を提案" and 8.6: run the spec's proposer in the work tree
 /// and record its edits as a candidate, measured like `evaluate --commit <sha>`. A worker that
 /// fails, times out, leaves nothing or edits out of scope records nothing; the work tree is
 /// left clean at the parent.
-pub fn propose(
-    spec_path: &Path,
-    lab_root: &Path,
-    task: Option<&Path>,
-) -> std::result::Result<Proposal, ProposeError> {
+pub fn propose(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::result::Result<Proposal, ProposeError> {
+    let outcome = propose_once(spec_path, lab_root, task);
+    if let Err(ProposeError::Refused(reason)) = &outcome { record_refusal(lab_root, reason); }
+    outcome }
+fn record_refusal(lab_root: &Path, reason: &str) { let lab = Lab::new(lab_root);
+    let Ok(mut state) = lab.state() else { return };
+    let Some(generation) = state.current_generation.clone() else { return };
+    let body = EventBody::ProposalRefused(ProposalRefused { reason: reason.to_string() });
+    let Ok(event) = Event::with_generation(Some(generation), body) else { return };
+    let _ = lab.append(&mut state, event); }
+fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::result::Result<Proposal, ProposeError> {
     let (spec, _) = Spec::load(spec_path)?;
     // The block is validated first, before anything else. Its refusals are the spec's own:
     // `Spec::proposer` fails only through `Error::Schema`, and they name no category.
     let proposer = spec.proposer().map_err(|error| match error {
-        Error::Schema(message) => ProposeError::Refused(message),
-        other => ProposeError::Other(other),
-    })?;
+        Error::Schema(message) => ProposeError::Refused(message),         other => ProposeError::Other(other), })?;
     // The file is read again for every run (harness-design.md 8.3): when it has
     // disappeared by then, that run fails with a message that names the path.
-    let task =
-        match task {
-            Some(path) => Some(std::fs::read(path).map_err(|error| {
+    let task = match task { Some(path) => Some(std::fs::read(path).map_err(|error| {
                 Error::Runner(format!("cannot read task file {}: {error}", path.display()))
-            })?),
-            None => None,
-        };
+            })?),             None => None,         };
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
@@ -282,7 +167,6 @@ pub fn propose(
     git::run(&work, &["checkout", "--quiet", "--detach", &link.base])?;
     // The repository as it is before the worker runs (harness-design.md 8.6).
     let snapshot = git::snapshot_repo(&work)?;
-
     // The id exists before the worker runs: its directory carries it, and the prompt names it.
     let candidate = format!("cand-{}", Uuid::new_v4().simple());
     let worker = lab.worker(&candidate);
@@ -290,16 +174,9 @@ pub fn propose(
     let earlier = state.candidates_of(&generation.id);
     let revises = link.revises.as_deref().and_then(|id| earlier.iter().copied().find(|other| other.id == id));
     let prompt = crate::worker::prompt(&crate::worker::Projection {
-        candidate: &candidate,
-        work: &work,
-        metric: &spec.objective.metric,
-        direction: spec.objective.direction,
-        baseline: baseline.median,
-        scope: &generation.scope.current,
-        task: task.as_deref(),
-        earlier: &earlier,
-        revises,
-    });
+        candidate: &candidate,         work: &work,         metric: &spec.objective.metric,
+        direction: spec.objective.direction,         baseline: baseline.median,
+        scope: &generation.scope.current,         task: task.as_deref(),         earlier: &earlier, revises,     });
     let prompt_path = worker.join("prompt.md");
     std::fs::write(&prompt_path, &prompt)?;
     let run = crate::worker::run(proposer, &work, &prompt)?;
@@ -311,9 +188,7 @@ pub fn propose(
         std::fs::write(worker.join("stderr.txt"), &run.stderr)?;
         if let Some(message) =
             refusal(&run, proposer.timeout_sec, &work, &parent, &snapshot, &generation.scope.universe)?
-        {
-            return Err(ProposeError::Refused(message));
-        }
+        { return Err(ProposeError::Refused(message)); }
         let subject = crate::worker::commit_subject(&run.stdout, &candidate);
         let commit = git::commit_all_as(&work, &subject)?
             .ok_or_else(|| ProposeError::Refused("worker left no changes".into()))?;
@@ -321,70 +196,32 @@ pub fn propose(
         // The stop rules do not run here: they applied before the worker, and apply again only
         // after the recording and the measurement — a candidate whose worker finished is never
         // lost to the clock.
-        let evaluation =
-            run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false)?;
-        Ok(Proposal {
-            candidate: evaluation.candidate,
-            commit,
-            verdict: evaluation.verdict,
-            reason: evaluation.reason,
-            closed: evaluation.closed,
-            prompt: prompt_path,
-        })
-    })();
-    match proposed {
-        Ok(proposal) => Ok(proposal),
-        Err(error) => {
+        let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false)?;
+        Ok(Proposal { candidate: evaluation.candidate,             commit,             verdict: evaluation.verdict,
+            reason: evaluation.reason,             closed: evaluation.closed,             prompt: prompt_path, }) })();
+    match proposed { Ok(proposal) => Ok(proposal),         Err(error) => {
             // State on disk is the truth about the recording: a recorded candidate keeps its
             // commit and its place at the frontier; anything else leaves the repository files
             // and the work tree as they were at the parent.
             let recorded = lab.state().is_ok_and(|state| state.candidates.contains_key(&candidate));
-            if !recorded {
-                clean_up_after_worker(&work, &parent, &snapshot);
-            }
-            Err(error)
-        }
-    }
-}
-
+            if !recorded { clean_up_after_worker(&work, &parent, &snapshot); }
+            Err(error) } } }
 /// The JSON object `harness propose` prints for one run; the loop echoes it in `results`.
-pub fn proposal_json(proposal: &Proposal) -> serde_json::Value {
-    serde_json::json!({
-        "candidate": proposal.candidate,
-        "commit": proposal.commit,
-        "verdict": proposal.verdict,
-        "reason": proposal.reason,
-        "closed": proposal.closed,
-        "prompt": proposal.prompt,
-    })
-}
-
+pub fn proposal_json(proposal: &Proposal) -> serde_json::Value { serde_json::json!({ "candidate": proposal.candidate,
+        "commit": proposal.commit, "verdict": proposal.verdict, "reason": proposal.reason, "closed": proposal.closed,
+        "prompt": proposal.prompt, }) }
 /// One run of the unattended loop, as the `loop` command reports it.
 #[derive(Debug)]
-pub struct LoopRun {
-    /// The generation the loop watched, when the lab opened one at all.
-    pub generation: Option<String>,
-    pub stopped: rules::LoopStop,
-    pub runs: usize,
+pub struct LoopRun { /// The generation the loop watched, when the lab opened one at all.
+    pub generation: Option<String>,     pub stopped: rules::LoopStop,     pub runs: usize,
     /// One entry per proposal, in order: the JSON object `propose` prints, or `{"refusal": …}`.
-    pub results: Vec<serde_json::Value>,
-    /// The generation's close reason, from the state after the last run.
-    pub closed: Option<CloseReason>,
-}
-
+    pub results: Vec<serde_json::Value>, /// The generation's close reason, from the state after the last run.
+    pub closed: Option<CloseReason>, }
 /// harness-design.md 8.3 "loop": call `propose` again and again until the generation closes,
 /// the run limit is made, or five proposals in a row are refused. The state on disk decides
 /// after every run — nothing is kept between runs. A failure ends the loop at once.
-pub fn loop_propose(
-    spec_path: &Path,
-    lab_root: &Path,
-    task: &Path,
-    run_limit: Option<usize>,
-    wait_sec: u64,
-) -> Result<LoopRun> {
-    if !task.exists() {
-        return Err(Error::Runner(format!("task file {} does not exist", task.display())));
-    }
+pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: Option<usize>, wait_sec: u64) -> Result<LoopRun> {
+    if !task.exists() { return Err(Error::Runner(format!("task file {} does not exist", task.display()))); }
     let lab = Lab::new(lab_root);
     let mut runs = 0;
     let mut refusals = 0;
@@ -392,460 +229,224 @@ pub fn loop_propose(
     let mut stopped = None;
     let mut closed = None;
     let mut generation_id = None;
-    while stopped.is_none() {
-        let state = lab.state()?;
+    while stopped.is_none() { let state = lab.state()?;
         let generation = loop_generation(&state);
         generation_id = generation.map(|generation| generation.id.clone());
         if let Some(reason) = rules::loop_stop(&state, runs, refusals, run_limit) {
             closed = generation.and_then(|generation| generation.close_reason);
             stopped = Some(reason);
-            break;
-        }
-        match propose(spec_path, lab_root, Some(task)) {
-            Ok(proposal) => {
-                results.push(proposal_json(&proposal));
+            break; }
+        match propose(spec_path, lab_root, Some(task)) { Ok(proposal) => { results.push(proposal_json(&proposal));
                 runs += 1;
-                refusals = 0;
-            }
-            Err(ProposeError::Refused(message)) => {
-                results.push(serde_json::json!({ "refusal": message }));
+                refusals = 0; }
+            Err(ProposeError::Refused(message)) => { results.push(serde_json::json!({ "refusal": message }));
                 runs += 1;
                 refusals += 1;
                 // A refusal records nothing, so the state above is still exact: sleep only
                 // when the loop goes on (it never sleeps once it has stopped).
                 if wait_sec > 0 && rules::loop_stop(&state, runs, refusals, run_limit).is_none() {
-                    std::thread::sleep(std::time::Duration::from_secs(wait_sec));
-                }
-            }
-            Err(ProposeError::Other(error)) => return Err(error),
-        }
-    }
-    Ok(LoopRun {
-        generation: generation_id,
-        stopped: stopped.expect("the loop always records a stop"),
-        runs,
-        results,
-        closed,
-    })
-}
-
+                    std::thread::sleep(std::time::Duration::from_secs(wait_sec)); } }
+            Err(ProposeError::Other(error)) => return Err(error),         } }
+    Ok(LoopRun { generation: generation_id, stopped: stopped.expect("the loop always records a stop"),
+        runs,         results,         closed,     }) }
 /// The generation the loop watches: the open one, else the latest closed one.
 fn loop_generation(state: &State) -> Option<&Generation> {
-    state
-        .current_generation
-        .as_ref()
-        .and_then(|id| state.generations.get(id))
-        .or_else(|| state.generations.values().max_by_key(|generation| generation.opened_at.clone()))
-}
-
+    state .current_generation .as_ref() .and_then(|id| state.generations.get(id))
+        .or_else(|| state.generations.values().max_by_key(|generation| generation.opened_at.clone())) }
 /// Undo a run that records nothing: the repository files go back first — the worker's own
 /// exclude rule must not hide its files from the discard — then the edits go. Errors are
 /// printed: the operator needs the original failure, not the cleanup's.
 fn clean_up_after_worker(work: &Path, parent: &str, snapshot: &git::RepoSnapshot) {
-    if let Err(error) = git::restore_repo(work, snapshot) {
-        eprintln!("harness: {error}");
-    }
-    if let Err(error) = git::discard_changes(work, parent) {
-        eprintln!("harness: {error}");
-    }
-}
-
+    if let Err(error) = git::restore_repo(work, snapshot) { eprintln!("harness: {error}"); }
+    if let Err(error) = git::discard_changes(work, parent) { eprintln!("harness: {error}"); } }
 /// Why the worker's run records nothing (harness-design.md 8.6): it timed out, failed, moved
 /// HEAD, edited the repository's configuration, left nothing, or edited outside the universe.
 /// `None` when its edits may be committed.
-fn refusal(
-    run: &crate::worker::WorkerRun,
-    timeout_sec: u64,
-    work: &Path,
-    base: &str,
-    snapshot: &git::RepoSnapshot,
-    universe: &[String],
-) -> Result<Option<String>> {
-    if run.timed_out {
-        return Ok(Some(format!("worker timed out after {timeout_sec}s")));
-    }
-    if run.exit_code != Some(0) {
-        let code = run.exit_code.map_or("unknown".to_string(), |code| code.to_string());
-        return Ok(Some(format!("worker exited with code {code}")));
-    }
+fn refusal(run: &crate::worker::WorkerRun, timeout_sec: u64, work: &Path, base: &str, snapshot: &git::RepoSnapshot, universe: &[String]) -> Result<Option<String>> {
+    if run.timed_out { return Ok(Some(format!("worker timed out after {timeout_sec}s"))); }
+    if let Some(seconds) = run.silent { return Ok(Some(format!("worker was silent for {seconds}s"))); }
+    if run.exit_code != Some(0) { let code = run.exit_code.map_or("unknown".to_string(), |code| code.to_string());
+        return Ok(Some(format!("worker exited with code {code}"))); }
     // HEAD is where `propose` left it, and the repository's configuration — `.git/config`, the
     // exclude rule, the hooks — is what it was before the worker ran.
-    if git::head(work)?.as_str() != base {
-        return Ok(Some("worker moved HEAD".into()));
-    }
-    if git::snapshot_repo(work)? != *snapshot {
-        return Ok(Some("worker edited the repository's configuration".into()));
+    if git::head(work)?.as_str() != base { return Ok(Some("worker moved HEAD".into())); }
+    if git::snapshot_repo(work)? != *snapshot { return Ok(Some("worker edited the repository's configuration".into()));
     }
     let changes = git::changes(work)?;
-    if changes.is_empty() {
-        return Ok(Some("worker left no changes".into()));
-    }
+    if changes.is_empty() { return Ok(Some("worker left no changes".into())); }
     let outside = crate::worker::out_of_scope(&changes, universe);
-    Ok((!outside.is_empty()).then(|| format!("worker edited out of scope: {}", outside.join(", "))))
-}
-
+    Ok((!outside.is_empty()).then(|| format!("worker edited out of scope: {}", outside.join(", ")))) }
 /// Where a candidate hangs in the DAG (harness-design.md 4) and the commit it must descend from:
 /// the generation's base, or the revised candidate's commit.
-struct Link {
-    parent: Option<String>,
-    revises: Option<String>,
-    base: String,
-}
-
+struct Link { parent: Option<String>,     revises: Option<String>,     base: String, }
 /// The candidates of `generation` waiting in `revise` that nothing revises yet: what `propose`
 /// and `revise` continue from, and what `harness status` still awaits a revision.
 pub(crate) fn awaiting_revision<'a>(state: &'a State, generation: &str) -> Vec<&'a Candidate> {
-    state
-        .candidates_of(generation)
-        .into_iter()
-        .filter(|candidate| {
-            candidate.status == CandidateStatus::Revise
-                && !state
-                    .candidates
-                    .values()
-                    .any(|other| other.revises.as_deref() == Some(candidate.id.as_str()))
-        })
-        .collect()
-}
-
+    state .candidates_of(generation) .into_iter() .filter(|candidate| { candidate.status == CandidateStatus::Revise
+                && !state .candidates .values() .any(|other| other.revises.as_deref() == Some(candidate.id.as_str()))
+        }) .collect() }
 /// The one candidate a revision or a proposal continues from, when exactly one awaits; two or
 /// more are ambiguous.
-fn only_pending<'a>(pending: &[&'a Candidate]) -> Result<Option<&'a Candidate>> {
-    match pending {
-        [only] => Ok(Some(only)),
-        [] => Ok(None),
-        many => {
-            Err(Error::Runner(format!("{} candidates await a revision; name one with --revises", many.len())))
-        }
-    }
-}
-
+fn only_pending<'a>(pending: &[&'a Candidate]) -> Result<Option<&'a Candidate>> { match pending {
+        [only] => Ok(Some(only)),         [] => Ok(None),         many => {
+            Err(Error::Runner(format!("{} candidates await a revision; name one with --revises", many.len()))) } } }
 /// Where a proposal hangs (harness-design.md 8.3 "candidate を提案"): as the revision of the
 /// candidate awaiting one, else on the frontier, else on the generation's base.
 fn proposal_link(state: &State, generation: &Generation) -> Result<Link> {
-    if let Some(only) = only_pending(&awaiting_revision(state, &generation.id))? {
-        return Ok(Link {
-            parent: Some(only.id.clone()),
-            revises: Some(only.id.clone()),
-            base: only.commit.clone(),
-        });
-    }
+    if let Some(only) = only_pending(&awaiting_revision(state, &generation.id))? { return Ok(Link {
+            parent: Some(only.id.clone()),             revises: Some(only.id.clone()),
+            base: only.commit.clone(),         }); }
     let frontier = state.frontier.as_deref().and_then(|id| state.candidates.get(id));
-    Ok(match frontier {
-        Some(frontier) if frontier.generation == generation.id => {
-            Link { parent: Some(frontier.id.clone()), revises: None, base: frontier.commit.clone() }
-        }
-        _ => Link { parent: None, revises: None, base: generation.base_commit.clone() },
-    })
-}
-
+    Ok(match frontier { Some(frontier) if frontier.generation == generation.id => {
+            Link { parent: Some(frontier.id.clone()), revises: None, base: frontier.commit.clone() } }
+        _ => Link { parent: None, revises: None, base: generation.base_commit.clone() },     }) }
 /// What every candidate needs first (harness-design.md 7): the stop rules, which may close the
 /// generation, then a baseline the verdict can be judged against. `apply_stop_rules` is false
 /// for `propose`'s candidate: the rules ran before the worker, and run again only after the
 /// candidate is recorded and measured — a candidate whose worker finished is never lost to the
 /// clock.
-fn prelude(
-    lab: &Lab,
-    state: &mut State,
-    generation: &Generation,
-    spec: &Spec,
-    apply_stop_rules: bool,
-) -> Result<(u32, BaselineStats)> {
+fn prelude(     lab: &Lab,     state: &mut State,     generation: &Generation,     spec: &Spec,
+    apply_stop_rules: bool, ) -> Result<(u32, BaselineStats)> {
     if apply_stop_rules && let Some(reason) = close_if_stopped(lab, state, &spec.objective)? {
-        return Err(Error::Runner(format!("generation closed ({reason:?}); open a new one")));
-    }
+        return Err(Error::Runner(format!("generation closed ({reason:?}); open a new one"))); }
     let measured = baseline_stats(generation, spec)?;
-    if !measured.1.is_valid(Judgment {
-        reps: spec.objective.reps,
-        min_effect: spec.objective.min_effect,
-        max_relative_spread: spec.objective.max_relative_spread,
-    }) {
-        return Err(Error::Runner("oracle is invalid: baseline spread exceeds the limit".into()));
-    }
-    Ok(measured)
-}
-
+    if !measured.1.is_valid(Judgment { reps: spec.objective.reps,         min_effect: spec.objective.min_effect,
+        max_relative_spread: spec.objective.max_relative_spread,     }) {
+        return Err(Error::Runner("oracle is invalid: baseline spread exceeds the limit".into())); }
+    Ok(measured) }
 /// `named` is the id already given to a worker (`propose`); None picks a fresh one.
-fn run_candidate(
-    spec: &Spec,
-    lab: &Lab,
-    state: &mut State,
-    commit: Option<&str>,
-    link: Link,
-    named: Option<String>,
-    apply_stop_rules: bool,
-) -> Result<Evaluation> {
+fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     commit: Option<&str>,
+    link: Link,     named: Option<String>,     apply_stop_rules: bool, ) -> Result<Evaluation> {
     let generation = open_generation(state)?.clone();
     let (epoch, baseline) = prelude(lab, state, &generation, spec, apply_stop_rules)?;
-
     require_clean_work(lab)?;
-    if let Some(commit) = commit {
-        verify_commit(&lab.work(), commit)?;
-        git::run(&lab.work(), &["checkout", "--quiet", "--detach", commit])?;
-    }
+    if let Some(commit) = commit { verify_commit(&lab.work(), commit)?;
+        git::run(&lab.work(), &["checkout", "--quiet", "--detach", commit])?; }
     let commit = git::head(&lab.work())?;
     // harness-design.md 8.3: a candidate is made from its parent.
     if !git::is_ancestor(&lab.work(), &link.base, &commit)? {
-        return Err(Error::Runner(format!("candidate {commit} is not a descendant of {}", link.base)));
-    }
-
+        return Err(Error::Runner(format!("candidate {commit} is not a descendant of {}", link.base))); }
     let candidate = named.unwrap_or_else(|| format!("cand-{}", Uuid::new_v4().simple()));
-    lab.append(
-        state,
-        Event::with_generation(
-            Some(generation.id.clone()),
+    lab.append(         state,         Event::with_generation(             Some(generation.id.clone()),
             EventBody::CandidateProposed(CandidateProposed {
-                id: candidate.clone(),
-                commit: commit.clone(),
-                parent: link.parent,
-                revises: link.revises,
-            }),
-        )?,
-    )?;
-
+                id: candidate.clone(),                 commit: commit.clone(),
+                parent: link.parent,                 revises: link.revises,             }),         )?, )?;
     let outcome = measure::measure(spec, &lab.work(), &lab.blobs())?;
-    let (verdict, reason) = match outcome {
-        Outcome::Measured(measured) => {
+    let (verdict, reason) = match outcome { Outcome::Measured(measured) => {
             let value = objective_value(&measured.result.metrics, &spec.objective.metric)?;
-            let verdict = judge::decide(
-                baseline,
-                value,
-                spec.objective.direction,
-                &measured.result.gate,
-                Judgment {
-                    reps: spec.objective.reps,
-                    min_effect: spec.objective.min_effect,
-                    max_relative_spread: spec.objective.max_relative_spread,
-                },
-            );
+            let verdict = judge::decide(                 baseline,                 value,
+                spec.objective.direction,                 &measured.result.gate,                 Judgment {
+                    reps: spec.objective.reps,                     min_effect: spec.objective.min_effect,
+                    max_relative_spread: spec.objective.max_relative_spread,                 },             );
             // harness-design.md 4: a gate failure is revised until the cap, then it is final.
-            let verdict = match verdict {
-                Verdict::RejectGate
-                    if state.revision_depth(&candidate) < generation.budget.revision_cap as usize =>
-                {
-                    Verdict::Revise
-                }
-                other => other,
-            };
-            lab.append(
-                state,
-                Event::with_generation(
-                    Some(generation.id.clone()),
-                    EventBody::CandidateMeasured(CandidateMeasured {
-                        id: candidate.clone(),
-                        metrics: measured.result.metrics.clone(),
-                        gate: measured.result.gate.clone(),
-                        baseline_epoch: epoch,
-                    }),
-                )?,
-            )?;
-            (verdict, None)
-        }
+            let verdict = match verdict { Verdict::RejectGate
+                    if state.revision_depth(&candidate) < generation.budget.revision_cap as usize => { Verdict::Revise }
+                other => other,             };
+            lab.append(                 state,                 Event::with_generation(
+                    Some(generation.id.clone()), EventBody::CandidateMeasured(CandidateMeasured {
+                        id: candidate.clone(), metrics: measured.result.metrics.clone(),
+                        gate: measured.result.gate.clone(),                         baseline_epoch: epoch,
+                    }),                 )?,             )?;
+            (verdict, None) }
         Outcome::Crash { reason, .. } => (Verdict::Crash, Some(reason)),
-        Outcome::Invalid { reason, .. } => (Verdict::Invalid, Some(reason)),
-    };
-    lab.append(
-        state,
-        Event::with_generation(
-            Some(generation.id.clone()),
-            EventBody::CandidateVerdict(CandidateVerdict { id: candidate.clone(), verdict }),
-        )?,
-    )?;
+        Outcome::Invalid { reason, .. } => (Verdict::Invalid, Some(reason)),     };
+    lab.append(         state,         Event::with_generation(             Some(generation.id.clone()),
+            EventBody::CandidateVerdict(CandidateVerdict { id: candidate.clone(), verdict }),         )?, )?;
     let closed = close_if_stopped(lab, state, &spec.objective)?;
-    Ok(Evaluation { candidate, verdict, reason, closed })
-}
-
+    Ok(Evaluation { candidate, verdict, reason, closed }) }
 /// Promote the current frontier. Tune is automatic; optimize needs an explicit approval.
 pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimize: bool) -> Result<String> {
     let (spec, _) = Spec::load(spec_path)?;
-    if spec.oracle.network == Network::Open {
-        return Err(Error::Runner(
+    if spec.oracle.network == Network::Open { return Err(Error::Runner(
             "open generations do not promote; run the oracle offline or enforced (harness-design.md 8.4)"
-                .into(),
-        ));
-    }
+                .into(),         )); }
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
-
-    match generation.class {
-        TransformClass::Tune => {}
+    match generation.class { TransformClass::Tune => {}
         TransformClass::Optimize if approve_optimize => {}
-        TransformClass::Optimize => {
-            return Err(Error::Runner("optimize promotion needs human approval".into()));
-        }
-        TransformClass::Explore => {
-            return Err(Error::Runner("explore candidates are memo-only".into()));
-        }
-    }
-
-    let frontier = state
-        .frontier
-        .clone()
+        TransformClass::Optimize => { return Err(Error::Runner("optimize promotion needs human approval".into())); }
+        TransformClass::Explore => { return Err(Error::Runner("explore candidates are memo-only".into())); } }
+    let frontier = state .frontier .clone()
         .ok_or_else(|| Error::Runner("there is no kept candidate to promote".into()))?;
-    let candidate = state
-        .candidates
-        .get(&frontier)
-        .ok_or_else(|| Error::State(format!("unknown frontier {frontier}")))?
-        .clone();
+    let candidate = state .candidates .get(&frontier)
+        .ok_or_else(|| Error::State(format!("unknown frontier {frontier}")))? .clone();
     if candidate.generation != generation.id {
-        return Err(Error::State("frontier belongs to another generation".into()));
-    }
-
-    if git::head(subject)? != generation.base_commit {
-        return Err(Error::Runner(
-            "subject advanced since the generation opened; open a new generation".into(),
-        ));
-    }
-    if !git::is_clean(subject)? {
-        return Err(Error::Runner("subject has uncommitted changes".into()));
-    }
-
+        return Err(Error::State("frontier belongs to another generation".into())); }
+    if git::head(subject)? != generation.base_commit { return Err(Error::Runner(
+            "subject advanced since the generation opened; open a new generation".into(), )); }
+    if !git::is_clean(subject)? { return Err(Error::Runner("subject has uncommitted changes".into())); }
     // Re-measure the whole composition before touching the subject.
     require_clean_work(&lab)?;
     let outcome = measure::measure(&spec, &lab.work(), &lab.blobs())?;
-    match outcome {
-        Outcome::Measured(measured) => {
-            if measured.result.gate.status != GateStatus::Pass {
-                return Err(Error::Runner("promotion gate failed; candidate returned to the lab".into()));
-            }
+    match outcome { Outcome::Measured(measured) => { if measured.result.gate.status != GateStatus::Pass {
+                return Err(Error::Runner("promotion gate failed; candidate returned to the lab".into())); }
             let (_, baseline) = baseline_stats(&generation, &spec)?;
             let value = objective_value(&measured.result.metrics, &spec.objective.metric)?;
-            let verdict = judge::decide(
-                baseline,
-                value,
-                spec.objective.direction,
-                &measured.result.gate,
-                Judgment {
-                    reps: spec.objective.reps,
-                    min_effect: spec.objective.min_effect,
-                    max_relative_spread: spec.objective.max_relative_spread,
-                },
-            );
-            if verdict != Verdict::Keep {
-                return Err(Error::Runner(
-                    "candidate no longer clears the objective; promotion stopped".into(),
-                ));
-            }
-        }
+            let verdict = judge::decide(                 baseline,                 value,
+                spec.objective.direction,                 &measured.result.gate,                 Judgment {
+                    reps: spec.objective.reps,                     min_effect: spec.objective.min_effect,
+                    max_relative_spread: spec.objective.max_relative_spread,                 },             );
+            if verdict != Verdict::Keep { return Err(Error::Runner(
+                    "candidate no longer clears the objective; promotion stopped".into(), )); } }
         Outcome::Crash { reason, .. } => {
-            return Err(Error::Runner(format!("promotion measurement crashed: {reason}")));
-        }
+            return Err(Error::Runner(format!("promotion measurement crashed: {reason}"))); }
         Outcome::Invalid { reason, .. } => {
-            return Err(Error::Runner(format!("promotion measurement invalid: {reason}")));
-        }
-    }
-
+            return Err(Error::Runner(format!("promotion measurement invalid: {reason}"))); } }
     git::fetch_from(subject, &lab.work(), &candidate.commit)?;
     git::run(subject, &["merge", "--quiet", "--ff-only", "FETCH_HEAD"])?;
     let promoted = git::head(subject)?;
     // harness-design.md 9.3: a successful promotion closes the generation.
     close(&lab, &mut state, &generation.id, CloseReason::Promoted)?;
-    Ok(promoted)
-}
-
+    Ok(promoted) }
 /// A human ends the open generation (harness-design.md 3, 人間の判断).
-pub struct Closed {
-    pub generation: String,
-    pub reason: CloseReason,
-    pub archive: PathBuf,
-}
-
-pub fn close_generation(lab_root: &Path) -> Result<Closed> {
-    let lab = Lab::new(lab_root);
+pub struct Closed { pub generation: String,     pub reason: CloseReason,     pub archive: PathBuf, }
+pub fn close_generation(lab_root: &Path) -> Result<Closed> { let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.id.clone();
     let archive = close(&lab, &mut state, &generation, CloseReason::Human)?;
-    Ok(Closed { generation, reason: CloseReason::Human, archive })
-}
-
+    Ok(Closed { generation, reason: CloseReason::Human, archive }) }
 /// Apply the stop rules (harness-design.md 7, 8.3 "close"). Some(reason) once the generation closed.
 fn close_if_stopped(lab: &Lab, state: &mut State, objective: &ObjectiveSpec) -> Result<Option<CloseReason>> {
     let generation = open_generation(state)?.id.clone();
     match rules::stop_reason(state, &generation, OffsetDateTime::now_utc(), Some(objective)) {
-        Some(reason) => {
+        Some(CloseReason::Budget) if rules::keep_awaits_promotion(state, &generation) => Ok(None), Some(reason) => {
             close(lab, state, &generation, reason)?;
-            Ok(Some(reason))
-        }
-        None => Ok(None),
-    }
-}
-
+            Ok(Some(reason)) }
+        None => Ok(None),     } }
 /// Record the reason, then keep the generation's code and spec under lab/archive/<gen>/ (9.3).
 fn close(lab: &Lab, state: &mut State, generation: &str, reason: CloseReason) -> Result<PathBuf> {
-    lab.append(
-        state,
-        Event::with_generation(
-            Some(generation.to_string()),
-            EventBody::GenerationClosed(GenerationClosed { reason }),
-        )?,
-    )?;
-    archive(lab, generation)
-}
-
-fn archive(lab: &Lab, generation: &str) -> Result<PathBuf> {
-    let archive = lab.archive(generation);
+    lab.append(         state,         Event::with_generation(             Some(generation.to_string()),
+            EventBody::GenerationClosed(GenerationClosed { reason }),         )?,     )?;
+    archive(lab, generation) }
+fn archive(lab: &Lab, generation: &str) -> Result<PathBuf> { let archive = lab.archive(generation);
     std::fs::create_dir_all(&archive)?;
-    if lab.work().exists() {
-        let code = archive.join("code");
-        if code.exists() {
-            return Err(Error::Runner(format!(
-                "{} already holds the archived code; remove the work tree first",
-                code.display()
-            )));
-        }
-        std::fs::rename(lab.work(), &code)?;
-    }
-    if lab.spec().exists() {
-        std::fs::copy(lab.spec(), archive.join("spec.json"))?;
-    }
-    Ok(archive)
-}
-
+    if lab.work().exists() { let code = archive.join("code");
+        if code.exists() { return Err(Error::Runner(format!(
+                "{} already holds the archived code; remove the work tree first", code.display() ))); }
+        std::fs::rename(lab.work(), &code)?; }
+    if lab.spec().exists() { std::fs::copy(lab.spec(), archive.join("spec.json"))?; }
+    Ok(archive) }
 fn baseline_stats(generation: &Generation, spec: &Spec) -> Result<(u32, BaselineStats)> {
-    let epoch = generation
-        .baseline_epochs
-        .iter()
-        .max_by_key(|e| e.epoch)
+    let epoch = generation .baseline_epochs .iter() .max_by_key(|e| e.epoch)
         .ok_or_else(|| Error::Runner("no baseline measurement".into()))?;
-    let metric = epoch
-        .metrics
-        .iter()
-        .find(|m| m.name == spec.objective.metric)
+    let metric = epoch .metrics .iter() .find(|m| m.name == spec.objective.metric)
         .ok_or_else(|| Error::Runner("baseline lacks the objective metric".into()))?;
-    let mad = *epoch
-        .mad
-        .get(&spec.objective.metric)
+    let mad = *epoch .mad .get(&spec.objective.metric)
         .ok_or_else(|| Error::Runner("baseline lacks the objective MAD".into()))?;
-    Ok((epoch.epoch, BaselineStats { median: metric.value, mad }))
-}
-
+    Ok((epoch.epoch, BaselineStats { median: metric.value, mad })) }
 fn objective_value(metrics: &[Metric], name: &str) -> Result<f64> {
-    metrics
-        .iter()
-        .find(|m| m.name == name)
-        .map(|m| m.value)
-        .ok_or_else(|| Error::Runner(format!("objective metric {name} is missing")))
-}
-
-fn open_generation(state: &State) -> Result<&Generation> {
-    let id =
+    metrics .iter() .find(|m| m.name == name) .map(|m| m.value)
+        .ok_or_else(|| Error::Runner(format!("objective metric {name} is missing"))) }
+fn open_generation(state: &State) -> Result<&Generation> { let id =
         state.current_generation.as_deref().ok_or_else(|| Error::State("no generation is open".into()))?;
-    state.generations.get(id).ok_or_else(|| Error::State(format!("unknown generation {id}")))
-}
-
-fn require_clean_work(lab: &Lab) -> Result<()> {
-    if !git::is_clean(&lab.work())? {
-        return Err(Error::Runner("work tree has uncommitted changes; commit a candidate first".into()));
-    }
-    Ok(())
-}
-
+    state.generations.get(id).ok_or_else(|| Error::State(format!("unknown generation {id}"))) }
+fn require_clean_work(lab: &Lab) -> Result<()> { if !git::is_clean(&lab.work())? {
+        return Err(Error::Runner("work tree has uncommitted changes; commit a candidate first".into())); }
+    Ok(()) }
 fn verify_commit(repo: &Path, commit: &str) -> Result<()> {
     git::run(repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")])?;
-    Ok(())
-}
-
+    Ok(()) }
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1565,8 +1166,8 @@ mod tests {
     }
 
     /// The clock cannot eat a finished candidate: when the budget runs out during the run,
-    /// the candidate is still recorded and measured, and `propose` prints its JSON with
-    /// `closed` set (harness-design.md 6).
+    /// the candidate is still recorded and measured, and the keep awaits its promotion —
+    /// the budget alone cannot close the generation over a keeper (harness-design.md 6).
     #[test]
     fn propose_records_the_candidate_when_the_budget_runs_out_during_the_run() {
         let root = temp_dir();
@@ -1580,15 +1181,15 @@ mod tests {
 
         let proposal = propose(&spec_path, &lab, None).unwrap();
         assert_eq!(proposal.verdict, Verdict::Keep);
-        assert_eq!(proposal.closed, Some(CloseReason::Budget));
+        assert_eq!(proposal.closed, None);
         let lab = Lab::new(&lab);
         let state = lab.state().unwrap();
         assert!(state.candidates.contains_key(&proposal.candidate));
         assert_eq!(state.frontier.as_deref(), Some(proposal.candidate.as_str()));
-        assert_eq!(state.current_generation, None);
-        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Budget));
-        // The closed generation is archived with the work tree at the candidate's commit.
-        assert_eq!(git::head(&lab.archive(&opened.generation).join("code")).unwrap(), proposal.commit);
+        assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
+        assert_eq!(state.generations[&opened.generation].close_reason, None);
+        // The work tree stays at the kept candidate's commit, awaiting the promotion.
+        assert_eq!(git::head(&lab.work()).unwrap(), proposal.commit);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1830,8 +1431,8 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// One iteration in the budget: the loop makes one run, the keep closes the generation
-    /// as `budget`, and the code is archived (harness-design.md 7, 8.3).
+    /// One iteration in the budget: the loop stops for the spent budget while the keep awaits
+    /// its promotion; promoting closes the generation and archives the code (harness-design.md 7, 8.3).
     #[test]
     fn loop_closes_the_generation_when_the_budget_runs_out() {
         let root = temp_dir();
@@ -1849,17 +1450,27 @@ mod tests {
 
         let run = loop_propose(&spec_path, &lab, &task, None, 0).unwrap();
         assert_eq!(run.generation.as_deref(), Some(opened.generation.as_str()));
-        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Closed, 1));
-        assert_eq!(run.closed, Some(CloseReason::Budget));
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Budget, 1));
+        assert_eq!(run.closed, None);
         assert_eq!(run.results.len(), 1);
         assert_eq!(run.results[0]["verdict"], "keep");
-        assert_eq!(run.results[0]["closed"], "budget");
-        // The generation is closed and its code archived: the work tree is gone.
+        // The budget cannot discard a keep that awaits its promotion: the generation stays
+        // open at the kept candidate, whose commit sits on the work tree.
+        let kept = run.results[0]["candidate"].as_str().unwrap();
         let lab = Lab::new(&lab);
-        assert!(!lab.work().exists());
+        let state = lab.state().unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
+        assert_eq!(state.frontier.as_deref(), Some(kept));
+        assert_eq!(state.generations[&opened.generation].close_reason, None);
+        assert_eq!(git::head(&lab.work()).unwrap(), state.candidates[kept].commit);
+
+        // Promoting the keep closes the generation as `promoted`, and the code is archived:
+        // the work tree is gone.
+        promote(&spec_path, &lab.root(), &subject, false).unwrap();
         let state = lab.state().unwrap();
         assert!(state.current_generation.is_none());
-        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Budget));
+        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Promoted));
+        assert!(!lab.work().exists());
 
         fs::remove_dir_all(root).unwrap();
     }

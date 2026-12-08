@@ -1,249 +1,128 @@
 //! Thin git CLI wrapper. The control plane keeps using git's own semantics.
 //!
 //! Only the disposable work tree is reset. The subject is changed exclusively by promotion.
-
 use std::path::Path;
 use std::process::Command;
-
 use harness_core::{Error, Result};
-
-pub fn run(repo: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .map_err(|error| Error::Runner(format!("git {}: {error}", args.join(" "))))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(Error::Runner(format!(
-            "git {} failed ({}): {}",
-            args.join(" "),
-            output.status,
-            stderr.trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-pub fn head(repo: &Path) -> Result<String> {
-    run(repo, &["rev-parse", "HEAD"])
-}
-
-pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(["merge-base", "--is-ancestor", ancestor, descendant])
-        .output()?;
+pub fn run(repo: &Path, args: &[&str]) -> Result<String> { let output = Command::new("git") .arg("-C")
+        .arg(repo) .args(args) .output() .map_err(|error| Error::Runner(format!("git {}: {error}", args.join(" "))))?;
+    if !output.status.success() { let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(Error::Runner(format!( "git {} failed ({}): {}", args.join(" "),
+            output.status,             stderr.trim() ))); }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string()) }
+pub fn head(repo: &Path) -> Result<String> { run(repo, &["rev-parse", "HEAD"]) }
+pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> { let output = Command::new("git")
+        .arg("-C") .arg(repo) .args(["merge-base", "--is-ancestor", ancestor, descendant]) .output()?;
     match output.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(Error::Runner(format!(
-            "git merge-base failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))),
-    }
-}
-
+        Some(0) => Ok(true),         Some(1) => Ok(false),         _ => Err(Error::Runner(format!(
+            "git merge-base failed: {}", String::from_utf8_lossy(&output.stderr).trim() ))),     } }
 /// A clean work tree is required before committing a candidate or measuring a baseline.
-pub fn is_clean(repo: &Path) -> Result<bool> {
-    Ok(run(repo, &["status", "--porcelain"])?.is_empty())
-}
-
+pub fn is_clean(repo: &Path) -> Result<bool> { Ok(run(repo, &["status", "--porcelain"])?.is_empty()) }
 /// Clone `subject` next to the lab, then detach at `commit`. Fails if the destination exists.
-pub fn clone_at(subject: &Path, work: &Path, commit: &str) -> Result<()> {
-    if work.exists() {
-        return Err(Error::Runner(format!("work tree already exists: {}", work.display())));
-    }
+pub fn clone_at(subject: &Path, work: &Path, commit: &str) -> Result<()> { if work.exists() {
+        return Err(Error::Runner(format!("work tree already exists: {}", work.display()))); }
     let parent = work.parent().ok_or_else(|| Error::Runner("work tree has no parent".into()))?;
     std::fs::create_dir_all(parent)?;
-    let output =
-        Command::new("git").args(["clone", "--no-hardlinks", "--quiet"]).arg(subject).arg(work).output()?;
-    if !output.status.success() {
-        return Err(Error::Runner(format!(
-            "git clone failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
+    let output = Command::new("git").args(["clone", "--no-hardlinks", "--quiet"]).arg(subject).arg(work).output()?;
+    if !output.status.success() { return Err(Error::Runner(format!( "git clone failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim() ))); }
     run(work, &["checkout", "--quiet", "--detach", commit])?;
-    Ok(())
-}
-
+    Ok(()) }
 /// Commit everything in the disposable work tree. Returns None when there is nothing to commit.
-pub fn commit_all(work: &Path, message: &str) -> Result<Option<String>> {
-    commit_all_with(work, message, &[])
-}
-
+pub fn commit_all(work: &Path, message: &str) -> Result<Option<String>> { commit_all_with(work, message, &[]) }
 /// Who commits in the work tree: the harness, never the worker (harness-design.md 8.6).
 const HARNESS_IDENTITY: [(&str, &str); 4] = [
-    ("GIT_AUTHOR_NAME", "harness"),
-    ("GIT_AUTHOR_EMAIL", "harness@localhost"),
-    ("GIT_COMMITTER_NAME", "harness"),
-    ("GIT_COMMITTER_EMAIL", "harness@localhost"),
-];
-
+    ("GIT_AUTHOR_NAME", "harness"), ("GIT_AUTHOR_EMAIL", "harness@localhost"), ("GIT_COMMITTER_NAME", "harness"),
+    ("GIT_COMMITTER_EMAIL", "harness@localhost"), ];
 /// `commit_all` with the harness as author and committer, whatever the caller's git says
 /// (configuration and environment included).
 pub fn commit_all_as(work: &Path, message: &str) -> Result<Option<String>> {
-    commit_all_with(work, message, &HARNESS_IDENTITY)
-}
-
+    commit_all_with(work, message, &HARNESS_IDENTITY) }
 fn commit_all_with(work: &Path, message: &str, identity: &[(&str, &str)]) -> Result<Option<String>> {
-    if is_clean(work)? {
-        return Ok(None);
-    }
+    if is_clean(work)? { return Ok(None); }
     run(work, &["add", "--all"])?;
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(work)
-        .envs(identity.iter().copied())
-        .args(["commit", "--quiet", "--no-verify", "-m", message])
-        .output()
+    let output = Command::new("git") .arg("-C") .arg(work) .envs(identity.iter().copied())
+        .args(["commit", "--quiet", "--no-verify", "-m", message]) .output()
         .map_err(|error| Error::Runner(format!("git commit: {error}")))?;
-    if !output.status.success() {
-        return Err(Error::Runner(format!(
-            "git commit failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(Some(head(work)?))
-}
-
+    if !output.status.success() { return Err(Error::Runner(format!( "git commit failed ({}): {}",
+            output.status,             String::from_utf8_lossy(&output.stderr).trim() ))); }
+    Ok(Some(head(work)?)) }
 /// Everything in the work tree that differs from `HEAD` and is not ignored: tracked paths
 /// that changed — modified, deleted or added to the index, staged or not — plus untracked
 /// paths. The union, sorted, without duplicates, relative to the repository root with `/`
 /// separators. `-z` gives the paths raw: the porcelain format quotes unusual ones.
 pub fn changes(repo: &Path) -> Result<Vec<String>> {
     let mut listed: Vec<String> = run(repo, &["diff", "--name-only", "-z", "HEAD"])?
-        .split('\0')
-        .filter(|path| !path.is_empty())
-        .map(str::to_string)
-        .collect();
-    listed.extend(
-        run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?
-            .split('\0')
-            .filter(|path| !path.is_empty())
-            .map(str::to_string),
-    );
+        .split('\0') .filter(|path| !path.is_empty()) .map(str::to_string) .collect();
+    listed.extend( run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?
+            .split('\0') .filter(|path| !path.is_empty()) .map(str::to_string),     );
     listed.sort();
     listed.dedup();
-    Ok(listed)
-}
-
+    Ok(listed) }
 /// Drop every uncommitted change in the disposable work tree and leave it at `commit`:
 /// `reset --hard` moves HEAD back to `commit` (a worker may have committed) and resets the
 /// tracked files, staged or not; `clean -ffd` removes untracked files and directories,
 /// nested repositories included; ignored files may stay. No objects are written — the run
 /// this undoes may have failed precisely because git cannot write.
-pub fn discard_changes(work: &Path, commit: &str) -> Result<()> {
-    run(work, &["reset", "--hard", "--quiet", commit])?;
+pub fn discard_changes(work: &Path, commit: &str) -> Result<()> { run(work, &["reset", "--hard", "--quiet", commit])?;
     // The first pass still sees the rules the worker wrote: a `.gitignore` it left behind can
     // hide its own files from this one pass. One more pass, never more than two.
     run(work, &["clean", "--quiet", "--force", "-ffd"])?;
-    if !is_clean(work)? {
-        run(work, &["clean", "--quiet", "--force", "-ffd"])?;
-    }
-    Ok(())
-}
-
+    if !is_clean(work)? { run(work, &["clean", "--quiet", "--force", "-ffd"])?; }
+    Ok(()) }
 /// The repository files a worker can reach from inside the work tree (harness-design.md 8.6):
 /// the bytes of `.git/config` and `.git/info/exclude`, and of every regular file directly in
 /// `.git/hooks`. `None` is a file the worker deleted. Other files under `.git` are a known
 /// gap, not this snapshot's business.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RepoSnapshot {
-    config: Option<Vec<u8>>,
-    exclude: Option<Vec<u8>>,
-    hooks: Vec<(String, Vec<u8>)>,
-}
-
+pub struct RepoSnapshot { config: Option<Vec<u8>>,     exclude: Option<Vec<u8>>,     hooks: Vec<(String, Vec<u8>)>, }
 /// The work tree's repository as it is before the worker runs.
-pub fn snapshot_repo(work: &Path) -> Result<RepoSnapshot> {
-    let git = work.join(".git");
+pub fn snapshot_repo(work: &Path) -> Result<RepoSnapshot> { let git = work.join(".git");
     let config = read_optional(&git.join("config"))?;
     let exclude = read_optional(&git.join("info").join("exclude"))?;
     let mut hooks = Vec::new();
     let read = match std::fs::read_dir(git.join("hooks")) {
-        Ok(read) => read,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RepoSnapshot { config, exclude, hooks });
-        }
-        Err(error) => return Err(error.into()),
-    };
-    for entry in read {
-        let entry = entry?;
+        Ok(read) => read,         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RepoSnapshot { config, exclude, hooks }); }
+        Err(error) => return Err(error.into()),     };
+    for entry in read { let entry = entry?;
         // Only regular files count; a symlink or a directory is not part of the comparison.
         if entry.file_type()?.is_file() {
-            hooks.push((entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path())?));
-        }
-    }
+            hooks.push((entry.file_name().to_string_lossy().into_owned(), std::fs::read(entry.path())?)); } }
     hooks.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(RepoSnapshot { config, exclude, hooks })
-}
-
+    Ok(RepoSnapshot { config, exclude, hooks }) }
 /// The bytes of a file that may be gone.
-fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
-    match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> { match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)), Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),     } }
 /// Put the repository files back the way `snapshot_repo` saw them: rewrite what changed or
 /// went missing, delete what was added. Files already as snapshotted are left untouched.
-pub fn restore_repo(work: &Path, snapshot: &RepoSnapshot) -> Result<()> {
-    let git = work.join(".git");
+pub fn restore_repo(work: &Path, snapshot: &RepoSnapshot) -> Result<()> { let git = work.join(".git");
     write_back(&git.join("config"), snapshot.config.as_deref())?;
     write_back(&git.join("info").join("exclude"), snapshot.exclude.as_deref())?;
-    for (name, bytes) in &snapshot.hooks {
-        write_back(&git.join("hooks").join(name), Some(bytes))?;
-    }
+    for (name, bytes) in &snapshot.hooks { write_back(&git.join("hooks").join(name), Some(bytes))?; }
     let read = match std::fs::read_dir(git.join("hooks")) {
-        Ok(read) => read,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    for entry in read {
-        let entry = entry?;
+        Ok(read) => read,         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),     };
+    for entry in read { let entry = entry?;
         let name = entry.file_name().to_string_lossy().into_owned();
         if entry.file_type()?.is_file() && !snapshot.hooks.iter().any(|(kept, _)| *kept == name) {
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
-}
-
+            std::fs::remove_file(entry.path())?; } }
+    Ok(()) }
 /// Write `bytes` back to `path`, or delete the file when there are none — what was snapshotted
 /// as absent must not be there. A file already as it should be is left untouched.
-fn write_back(path: &Path, bytes: Option<&[u8]>) -> Result<()> {
-    match bytes {
-        Some(bytes) => {
-            if std::fs::read(path).is_ok_and(|current| current == bytes) {
-                return Ok(());
-            }
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
+fn write_back(path: &Path, bytes: Option<&[u8]>) -> Result<()> { match bytes { Some(bytes) => {
+            if std::fs::read(path).is_ok_and(|current| current == bytes) { return Ok(()); }
+            if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
             std::fs::write(path, bytes)?;
-            Ok(())
-        }
+            Ok(()) }
         None => match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error.into()),
-        },
-    }
-}
-
+            Ok(()) => Ok(()), Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),         },     } }
 /// Fetch a commit from the work clone into the subject without checking anything out.
 pub fn fetch_from(subject: &Path, work: &Path, commit: &str) -> Result<()> {
     run(subject, &["fetch", "--quiet", "--no-tags", work.to_str().unwrap_or(""), commit])?;
-    Ok(())
-}
-
+    Ok(()) }
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,132 +1,80 @@
 //! Stop rules of the operational planner (harness-design.md 7, 8.3 "close"), and the stop
 //! decision of the unattended loop. Pure functions over state; nothing here runs a measurement.
-
 use crate::spec::ObjectiveSpec;
 use harness_core::result::Direction;
 use harness_core::state::{CandidateStatus, CloseReason, Generation, State};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
-
 /// "keep なし K = 5"
 const NO_KEEP_LIMIT: usize = 5;
 /// "同じ方向の gate 失敗 2 回"
 const GATE_FAILURE_LIMIT: usize = 2;
 /// Refused proposals in a row that end an unattended loop.
 pub const REFUSAL_LIMIT: usize = 5;
-
 /// Why an unattended loop stops. `Closed` also covers a lab that never opened a generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopStop {
-    Closed,
-    Runs,
-    Refusals,
-}
-
+pub enum LoopStop { Closed,     Budget,     Runs,     Refusals, }
 /// Iterations (proposed candidates) and seconds since the generation opened.
 /// Tokens are not counted: the proposer that would report them does not exist yet.
 pub fn budget_used(state: &State, generation: &Generation, now: OffsetDateTime) -> (usize, u64) {
     let iterations = state.candidates_of(&generation.id).len();
     let seconds = OffsetDateTime::parse(&generation.opened_at, &Rfc3339)
-        .map(|opened| (now - opened).whole_seconds().max(0) as u64)
-        .unwrap_or(0);
-    (iterations, seconds)
-}
-
+        .map(|opened| (now - opened).whole_seconds().max(0) as u64) .unwrap_or(0);
+    (iterations, seconds) }
 /// Why the generation must close, or None while it may continue. `objective` carries the
 /// optional target rule; None keeps the budget and stall rules only.
-pub fn stop_reason(
-    state: &State,
-    generation: &str,
-    now: OffsetDateTime,
-    objective: Option<&ObjectiveSpec>,
-) -> Option<CloseReason> {
+pub fn stop_reason(     state: &State,     generation: &str,     now: OffsetDateTime,
+    objective: Option<&ObjectiveSpec>, ) -> Option<CloseReason> {
     let generation = match state.generations.get(generation) {
-        Some(generation) => generation,
-        None => return None,
-    };
+        Some(generation) => generation,         None => return None,     };
     // The target comes first: a generation whose last allowed candidate reaches it closes
     // as target, not budget.
     if let Some(objective) = objective
         && target_reached(state, generation, objective)
-    {
-        return Some(CloseReason::Target);
-    }
+    { return Some(CloseReason::Target); }
     let (iterations, seconds) = budget_used(state, generation, now);
     if iterations >= generation.budget.max_iterations as usize || seconds >= generation.budget.max_seconds {
-        return Some(CloseReason::Budget);
-    }
-
+        return Some(CloseReason::Budget); }
     // Only concluded verdicts count. A crash or an invalid measurement is not the candidate's
     // doing (harness-design.md 4), and a candidate in `revise` has not concluded yet.
-    let mut concluded: Vec<CandidateStatus> = state
-        .candidates_of(&generation.id)
-        .into_iter()
-        .map(|candidate| candidate.status)
-        .filter(|status| {
-            matches!(
-                status,
-                CandidateStatus::Keep | CandidateStatus::RejectMetric | CandidateStatus::RejectGate
-            )
-        })
-        .collect();
+    let mut concluded: Vec<CandidateStatus> = state .candidates_of(&generation.id) .into_iter()
+        .map(|candidate| candidate.status) .filter(|status| { matches!(                 status,
+                CandidateStatus::Keep | CandidateStatus::RejectMetric | CandidateStatus::RejectGate ) }) .collect();
     concluded.reverse();
     let latest = |limit: usize| concluded.iter().take(limit).copied().collect::<Vec<_>>();
     let tail = latest(NO_KEEP_LIMIT);
-    if tail.len() == NO_KEEP_LIMIT && !tail.contains(&CandidateStatus::Keep) {
-        return Some(CloseReason::Stalled);
-    }
+    if tail.len() == NO_KEEP_LIMIT && !tail.contains(&CandidateStatus::Keep) { return Some(CloseReason::Stalled); }
     let tail = latest(GATE_FAILURE_LIMIT);
     if tail.len() == GATE_FAILURE_LIMIT && tail.iter().all(|s| *s == CandidateStatus::RejectGate) {
-        return Some(CloseReason::Stalled);
-    }
-    None
-}
-
+        return Some(CloseReason::Stalled); }
+    None }
 /// The target rule: a kept candidate's value of the objective metric reaches `objective.target`.
 /// A candidate that failed the gate never triggers it, whatever its metric: only a keep does.
 pub fn target_reached(state: &State, generation: &Generation, objective: &ObjectiveSpec) -> bool {
-    let Some(target) = objective.target else {
-        return false;
-    };
-    state.candidates_of(&generation.id).into_iter().any(|candidate| {
-        candidate.status == CandidateStatus::Keep
-            && candidate
-                .metrics
-                .iter()
-                .find(|metric| metric.name == objective.metric)
-                .is_some_and(|metric| reaches(metric.value, target, objective.direction))
-    })
-}
-
+    let Some(target) = objective.target else { return false; };
+    state.candidates_of(&generation.id).into_iter().any(|candidate| { candidate.status == CandidateStatus::Keep
+            && candidate .metrics .iter() .find(|metric| metric.name == objective.metric)
+                .is_some_and(|metric| reaches(metric.value, target, objective.direction)) }) }
 /// `value` meets `target` in the objective's direction.
-pub fn reaches(value: f64, target: f64, direction: Direction) -> bool {
-    match direction {
-        Direction::Higher => value >= target,
-        Direction::Lower => value <= target,
-    }
-}
-
+pub fn reaches(value: f64, target: f64, direction: Direction) -> bool { match direction {
+        Direction::Higher => value >= target,         Direction::Lower => value <= target,     } }
 /// The unattended loop's decision: go on, or stop for the first reason that applies — the
 /// generation closed (or never opened), the run limit was made, or five proposals in a row
 /// were refused. Pure over the state read from disk.
-pub fn loop_stop(
-    state: &State,
-    runs: usize,
-    consecutive_refusals: usize,
-    run_limit: Option<usize>,
-) -> Option<LoopStop> {
-    if state.current_generation.is_none() {
-        return Some(LoopStop::Closed);
-    }
-    if run_limit.is_some_and(|limit| runs >= limit) {
-        return Some(LoopStop::Runs);
-    }
-    if consecutive_refusals >= REFUSAL_LIMIT {
-        return Some(LoopStop::Refusals);
-    }
-    None
-}
-
+pub fn loop_stop(     state: &State,     runs: usize,     consecutive_refusals: usize,
+    run_limit: Option<usize>, ) -> Option<LoopStop> { if state.current_generation.is_none() {
+        return Some(LoopStop::Closed); }
+    let generation = state.current_generation.as_deref().and_then(|id| state.generations.get(id))?;
+    let (iterations, seconds) = budget_used(state, generation, OffsetDateTime::now_utc());
+    if iterations as u32 >= generation.budget.max_iterations || seconds >= generation.budget.max_seconds {
+        return Some(LoopStop::Budget); }
+    if run_limit.is_some_and(|limit| runs >= limit) { return Some(LoopStop::Runs); }
+    if consecutive_refusals >= REFUSAL_LIMIT { return Some(LoopStop::Refusals); }
+    None }
+/// A kept candidate that still awaits its promotion sits at the frontier.
+pub fn keep_awaits_promotion(state: &State, generation: &str) -> bool {
+    state.frontier.as_deref().and_then(|id| state.candidates.get(id)).is_some_and(|candidate| {
+        candidate.generation == generation && candidate.status == CandidateStatus::Keep }) }
 #[cfg(test)]
 mod tests {
     use super::*;

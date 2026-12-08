@@ -7,5 +7,4 @@ pub mod judge;
 pub mod log;
 pub mod result;
 pub mod state;
-
 pub use error::{Error, Result};
