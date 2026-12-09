@@ -47,7 +47,7 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let mut agent_summary = serde_json::json!({ "reused": true });
     if !reused { let agent = load_agent(agent_path.as_deref())?;
         agent_summary = serde_json::json!({ "command": agent.command, "timeoutSec": agent.timeout_sec, });
-        let prompt = prompt(&subject, &head, &out, &request);
+        let prompt = prompt(&subject, &head, &out, &request)?;
         std::fs::create_dir_all(&out)
             .map_err(|error| Error::Runner(format!("cannot create {}: {error}", out.display())))?;
         std::fs::write(out.join("prompt.md"), prompt.as_bytes())
@@ -56,10 +56,13 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
         if run.timed_out {
             return Err(Error::Runner(format!("the drafting agent timed out after {}s", agent.timeout_sec))); }
         if run.exit_code != Some(0) { let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-            return Err(Error::Runner(format!("the drafting agent exited with code {:?}: {}", run.exit_code, stderr))); }
+            let code = run.exit_code.map_or_else(|| "none".to_string(), |code| code.to_string());
+            return Err(Error::Runner(format!("the drafting agent exited with code {code}: {stderr}"))); }
         if let Ok(list) = git::changes(&subject) { if !list.is_empty() { return Err(Error::Runner(format!(
                     "the drafting agent edited the subject ({}); it may write only into the output directory",
                     list.join(", ") ))); } } }
+    if !out.join("spec.json").is_file() { return Err(Error::Runner(format!(
+        "the drafting agent wrote no spec.json in {}", out.display()))); }
     let (mut spec, _) = Spec::load(&out.join("spec.json"))
         .map_err(|error| Error::Runner(format!("cannot read the drafted spec.json: {error}")))?;
     let proven = prove(&mut spec, &subject, &head, &out).map_err(Error::Runner)?;
@@ -169,17 +172,7 @@ fn ignored(subject: &Path, out: &Path) -> bool { let path = out.to_string_lossy(
     Command::new("git") .arg("-C") .arg(subject) .arg("check-ignore") .arg("--quiet") .arg(format!("{path}/"))
         .output() .map(|output| output.status.code() == Some(0)) .unwrap_or(false) }
 fn canon(path: &Path) -> String { path.canonicalize().unwrap_or_else(|_| path.into()).display().to_string() }
-fn listing(root: &Path) -> Vec<String> { let mut paths = Vec::new();
-    walk(root, root, &mut paths);
-    paths.sort();
-    paths }
-fn walk(root: &Path, dir: &Path, paths: &mut Vec<String>) { let Ok(entries) = std::fs::read_dir(dir) else { return; };
-    for entry in entries.filter_map(|entry| entry.ok()) { let path = entry.path();
-        if path.ends_with(".git") { continue; }
-        let relative = path.strip_prefix(root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
-        paths.push(relative);
-        if path.is_dir() { walk(root, &path, paths); } } }
-fn prompt(subject: &Path, head: &str, out: &Path, request: &str) -> String { let mut prompt = format!(
+fn prompt(subject: &Path, head: &str, out: &Path, request: &str) -> Result<String> { let mut prompt = format!(
         "You are a drafting agent. Write into your working directory {} the files \
          spec.json, task.md, oracle.py, gate.py, and mutant.patch.\n\n",
         out.display() );
@@ -190,10 +183,10 @@ fn prompt(subject: &Path, head: &str, out: &Path, request: &str) -> String { let
     prompt.push_str("- mutant.patch is a unified diff of a mutant the gate MUST refuse; the harness applies it with git apply and expects the gate to answer fail.\n");
     prompt.push_str("- task.md briefs the worker of the lab; it names the editable scope of the spec (for example: You may edit only: src) and carries the committing rule: Do not commit and do not stage. The harness commits for you.\n\n");
     prompt.push_str("Rules: work only in the output directory; never touch the subject repository.\n\n");
-    prompt.push_str("The subject, at the head commit, checked out:\n");
-    for path in listing(subject) { prompt.push_str(&path);
+    prompt.push_str("The subject, at the head commit, checked out. Its tracked files:\n");
+    for path in git::tracked(subject)? { prompt.push_str(&path);
         prompt.push('\n'); }
     prompt.push_str("\nThe request, word for word:\n");
     prompt.push_str(request);
     if !request.ends_with('\n') { prompt.push('\n'); }
-    prompt }
+    Ok(prompt) }

@@ -13,8 +13,11 @@ harness setup
 
 Draft a lab for your request and prove the draft on your repository. The drafting
 agent writes `spec.json` and `task.md` into the output directory, the harness
-measures the base, and the gate must pass on the base and refuse a mutant. Pass
-`--approve` to open the generation as soon as the proof holds:
+measures the base, and the gate must pass on the base and refuse a mutant.
+`--agent <file>` chooses the drafting agent: a JSON file holding the command to
+run, the same shape as a proposer of a spec. When the output directory already
+holds `spec.json` and `task.md`, start reuses that draft and never launches the
+agent. Pass `--approve` to open the generation as soon as the proof holds:
 
 ```sh
 harness start --subject subject --request request.txt --out lab --approve

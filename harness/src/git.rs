@@ -59,6 +59,8 @@ pub fn changes(repo: &Path) -> Result<Vec<String>> {
     listed.sort();
     listed.dedup();
     Ok(listed) }
+pub fn tracked(repo: &Path) -> Result<Vec<String>> { Ok(run(repo, &["ls-files", "-z"])?
+    .split('\0') .filter(|path| !path.is_empty()) .map(str::to_string) .collect()) }
 /// Drop every uncommitted change in the disposable work tree and leave it at `commit`:
 /// `reset --hard` moves HEAD back to `commit` (a worker may have committed) and resets the
 /// tracked files, staged or not; `clean -ffd` removes untracked files and directories,
