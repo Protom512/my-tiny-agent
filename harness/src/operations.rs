@@ -5,7 +5,8 @@ use harness_core::event::{ BaselineMeasured, CandidateMeasured, CandidatePropose
 use harness_core::hash;
 use harness_core::judge::{self, BaselineStats, Judgment};
 use harness_core::result::{GateStatus, Metric};
-use harness_core::state::{ Candidate, CandidateStatus, CloseReason, Generation, State, TransformClass, Verdict, };
+use harness_core::state::{ Candidate, CandidateStatus, CloseReason, Generation, GenerationStatus,
+    State, TransformClass, Verdict, };
 use harness_core::{Error, Result};
 use uuid::Uuid;
 use crate::git;
@@ -362,13 +363,16 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
                 .into(),         )); }
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
-    let generation = open_generation(&state)?.clone();
+    let (generation, code, was_open) = match open_generation(&state) {
+        Ok(generation) => (generation.clone(), lab.work(), true),
+        Err(_) => { let generation = closed_generation_to_promote(&state)?;
+            (generation.clone(), lab.archive(&generation.id).join("code"), false) } };
     match generation.class { TransformClass::Tune => {}
         TransformClass::Optimize if approve_optimize => {}
         TransformClass::Optimize => { return Err(Error::Runner("optimize promotion needs human approval".into())); }
         TransformClass::Explore => { return Err(Error::Runner("explore candidates are memo-only".into())); } }
     let frontier = state .frontier .clone()
-        .ok_or_else(|| Error::Runner("there is no kept candidate to promote".into()))?;
+        .ok_or_else(|| Error::Runner("there is no keep candidate to promote".into()))?;
     let candidate = state .candidates .get(&frontier)
         .ok_or_else(|| Error::State(format!("unknown frontier {frontier}")))? .clone();
     if candidate.generation != generation.id {
@@ -376,9 +380,13 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
     if git::head(subject)? != generation.base_commit { return Err(Error::Runner(
             "subject advanced since the generation opened; open a new generation".into(), )); }
     if !git::is_clean(subject)? { return Err(Error::Runner("subject has uncommitted changes".into())); }
+    if !code.exists() { return Err(Error::Runner(format!(
+            "{} holds no code to re-measure; the generation cannot promote", code.display() ))); }
     // Re-measure the whole composition before touching the subject.
-    require_clean_work(&lab)?;
-    let outcome = measure::measure(&spec, &lab.work(), &lab.blobs())?;
+    if was_open { require_clean_work(&lab)?; }
+    else if !git::is_clean(&code)? {
+        return Err(Error::Runner("the archived code has uncommitted changes".into())); }
+    let outcome = measure::measure(&spec, &code, &lab.blobs())?;
     match outcome { Outcome::Measured(measured) => { if measured.result.gate.status != GateStatus::Pass {
                 return Err(Error::Runner("promotion gate failed; candidate returned to the lab".into())); }
             let (_, baseline) = baseline_stats(&generation, &spec)?;
@@ -393,12 +401,17 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
             return Err(Error::Runner(format!("promotion measurement crashed: {reason}"))); }
         Outcome::Invalid { reason, .. } => {
             return Err(Error::Runner(format!("promotion measurement invalid: {reason}"))); } }
-    git::fetch_from(subject, &lab.work(), &candidate.commit)?;
+    git::fetch_from(subject, &code, &candidate.commit)?;
     git::run(subject, &["merge", "--quiet", "--ff-only", "FETCH_HEAD"])?;
     let promoted = git::head(subject)?;
     // harness-design.md 9.3: a successful promotion closes the generation.
-    close(&lab, &mut state, &generation.id, CloseReason::Promoted)?;
+    if was_open { close(&lab, &mut state, &generation.id, CloseReason::Promoted)?; }
     Ok(promoted) }
+fn closed_generation_to_promote(state: &State) -> Result<&Generation> {
+    state .generations .values()
+        .filter(|generation| generation.status == GenerationStatus::Closed)
+        .max_by_key(|generation| generation.opened_at.clone())
+        .ok_or_else(|| Error::Runner("there is no keep candidate to promote".into())) }
 /// A human ends the open generation (harness-design.md 3, 人間の判断).
 pub struct Closed { pub generation: String,     pub reason: CloseReason,     pub archive: PathBuf, }
 pub fn close_generation(lab_root: &Path) -> Result<Closed> { let lab = Lab::new(lab_root);
@@ -712,6 +725,55 @@ mod tests {
         assert_eq!(git::head(&Lab::new(&lab).work()).unwrap(), advanced);
         assert!(archived.join(".git").exists());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_closed_generation_promotes_from_its_archive() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        let opened = init(&spec_path, &lab, &subject).unwrap();
+
+        let work = Lab::new(&lab).work();
+        fs::write(work.join("result.json"), improved(50.0)).unwrap();
+        let candidate = git::commit_all(&work, "halve ms").unwrap().unwrap();
+        let evaluation = evaluate(&spec_path, &lab, Some(&candidate)).unwrap();
+        assert_eq!(evaluation.verdict, Verdict::Keep);
+        let closed = close_generation(&lab).unwrap();
+        assert_eq!(closed.generation, opened.generation);
+        assert!(!Lab::new(&lab).work().exists());
+
+        let promoted = promote(&spec_path, &lab, &subject, false).unwrap();
+        assert_eq!(promoted, candidate);
+        assert_eq!(git::head(&subject).unwrap(), candidate);
+        assert_eq!(git::run(&subject, &["status", "--porcelain"]).unwrap(), "");
+        let state = Lab::new(&lab).state().unwrap();
+        assert!(state.current_generation.is_none());
+        assert_eq!(state.generations[&opened.generation].status, GenerationStatus::Closed);
+        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Human));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_closed_generation_without_a_keep_refuses() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        init(&spec_path, &lab, &subject).unwrap();
+        let evaluation = evaluate(&spec_path, &lab, None).unwrap();
+        assert_eq!(evaluation.verdict, Verdict::RejectMetric);
+        close_generation(&lab).unwrap();
+
+        let error = promote(&spec_path, &lab, &subject, false).unwrap_err().to_string();
+        assert!(error.contains("keep"), "{error}");
+        assert_eq!(git::head(&subject).unwrap(), base);
         fs::remove_dir_all(root).unwrap();
     }
 
