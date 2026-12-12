@@ -19,7 +19,10 @@ pub struct Generation { pub id: GenerationId,     pub status: GenerationStatus, 
     pub opened_at: String,     #[serde(default)]
     pub closed_at: Option<String>,     #[serde(default)]
     pub refusals: u32,     #[serde(default)]
-    pub last_refusal: Option<String>, }
+    pub last_refusal: Option<String>,
+    /// Seconds of harness work recorded on this generation, from `budgetSpent` events.
+    #[serde(default)]
+    pub spent_seconds: f64, }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationStatus { Open,     Closed, }
@@ -70,7 +73,13 @@ pub struct Candidate { pub id: CandidateId,     pub generation: GenerationId,   
     pub metrics: Vec<Metric>,     pub gate: Option<GateResult>,     pub baseline_epoch: Option<u32>,
     /// Proposal order within the generation, starting at 1. Derived from the log.
     #[serde(default)]
-    pub seq: u32, }
+    pub seq: u32,
+    /// The oracle's failed checks at this candidate's measurement, sorted by name.
+    #[serde(default)]
+    pub failed_checks: Vec<FailedCheck>, }
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FailedCheck { pub name: String,     pub reason: String, }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateStatus { Proposed,     Measured,

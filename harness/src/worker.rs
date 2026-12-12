@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 use harness_core::result::Direction;
-use harness_core::state::Candidate;
+use harness_core::state::{Candidate, FailedCheck};
 use harness_core::{Error, Result};
 use serde::Serialize;
 use crate::job::{Job, Limits};
@@ -21,9 +21,10 @@ pub struct Projection<'a> {
     pub scope: &'a [String], /// The `--task` file, verbatim.
     pub task: Option<&'a [u8]>, /// The generation's candidates so far, in proposal order.
     pub earlier: &'a [&'a Candidate], /// The candidate this one revises, when it does.
-    pub revises: Option<&'a Candidate>, }
+    pub revises: Option<&'a Candidate>, /// The latest measured candidate's failed checks.
+    pub failed_checks: &'a [FailedCheck], }
 /// The prompt: the required lines first, then each section that has content, in this order:
-/// Task, Earlier candidates, Revision.
+/// Task, Earlier candidates, Failed checks, Revision.
 pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
     let header = format!( "# Candidate {id}\n\
          Work directory: {work}\n\
@@ -43,6 +44,9 @@ pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
             let line = format!( "- {} {} {} {}={}\n",
                 candidate.seq,                 candidate.id,                 word(candidate.status),
                 p.metric,                 value,             );
+            prompt.extend_from_slice(line.as_bytes()); } }
+    if !p.failed_checks.is_empty() { section(&mut prompt, b"## Failed checks");
+        for check in p.failed_checks { let line = format!("{} {}\n", check.name, check.reason);
             prompt.extend_from_slice(line.as_bytes()); } }
     if let Some(revised) = p.revises { section(&mut prompt, b"## Revision");
         let heading = format!("Revises: {}\nGate failures:\n", revised.id);
@@ -220,6 +224,7 @@ mod tests {
             }),
             baseline_epoch: Some(1),
             seq,
+            failed_checks: Vec::new(),
         }
     }
 
@@ -239,6 +244,7 @@ mod tests {
             task: Some(b"Make it fast.\n"),
             earlier: &earlier,
             revises: Some(&second),
+            failed_checks: &[],
         };
         let prompt = String::from_utf8(prompt(&projection)).unwrap();
         assert_eq!(
@@ -276,6 +282,7 @@ mod tests {
             task: Some(b""),
             earlier: &[],
             revises: None,
+            failed_checks: &[],
         };
         assert_eq!(
             String::from_utf8(prompt(&projection)).unwrap(),
@@ -285,6 +292,41 @@ mod tests {
              Baseline: pass_rate=0.5\n\
              You may edit only: src\n\
              Do not run git; the harness commits for you.\n"
+        );
+    }
+
+    #[test]
+    fn prompt_names_the_failed_checks_of_the_latest_measured_candidate() {
+        let latest = candidate("cand-a", 1, CandidateStatus::RejectMetric, Some(90.0), &[]);
+        let mut with_checks = latest.clone();
+        with_checks.failed_checks = vec![
+            FailedCheck { name: "check.two".into(), reason: "reason two".into() },
+            FailedCheck { name: "check.one".into(), reason: "reason one".into() },
+        ];
+        let projection = Projection {
+            candidate: "cand-c",
+            work: Path::new("/labs/x/work"),
+            metric: "ms",
+            direction: Direction::Lower,
+            baseline: 100.0,
+            scope: &[],
+            task: None,
+            earlier: &[],
+            revises: None,
+            failed_checks: &with_checks.failed_checks,
+        };
+        assert_eq!(
+            String::from_utf8(prompt(&projection)).unwrap(),
+            "# Candidate cand-c\n\
+             Work directory: /labs/x/work\n\
+             Metric: ms (lower is better)\n\
+             Baseline: ms=100.0\n\
+             You may edit only: \n\
+             Do not run git; the harness commits for you.\n\
+             \n\
+             ## Failed checks\n\
+             check.two reason two\n\
+             check.one reason one\n"
         );
     }
 

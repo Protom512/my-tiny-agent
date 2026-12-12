@@ -4,6 +4,7 @@ use crate::spec::ObjectiveSpec;
 use harness_core::result::Direction;
 use harness_core::state::{CandidateStatus, CloseReason, Generation, State};
 use time::OffsetDateTime;
+#[cfg(test)]
 use time::format_description::well_known::Rfc3339;
 /// "keep なし K = 5"
 const NO_KEEP_LIMIT: usize = 5;
@@ -14,15 +15,9 @@ pub const REFUSAL_LIMIT: usize = 5;
 /// Why an unattended loop stops. `Closed` also covers a lab that never opened a generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopStop { Closed,     Budget,     Runs,     Refusals, }
-/// Iterations (proposed candidates) and seconds since the generation opened.
-/// Tokens are not counted: the proposer that would report them does not exist yet.
-pub fn budget_used(state: &State, generation: &Generation, now: OffsetDateTime) -> (usize, u64) {
+pub fn budget_used(state: &State, generation: &Generation, _now: OffsetDateTime) -> (usize, u64) {
     let iterations = state.candidates_of(&generation.id).len();
-    let at = generation .closed_at .as_deref()
-        .and_then(|closed| OffsetDateTime::parse(closed, &Rfc3339).ok()) .unwrap_or(now);
-    let seconds = OffsetDateTime::parse(&generation.opened_at, &Rfc3339)
-        .map(|opened| (at - opened).whole_seconds().max(0) as u64) .unwrap_or(0);
-    (iterations, seconds) }
+    (iterations, generation.spent_seconds.floor().max(0.0) as u64) }
 /// Why the generation must close, or None while it may continue. `objective` carries the
 /// optional target rule; None keeps the budget and stall rules only.
 pub fn stop_reason(     state: &State,     generation: &str,     now: OffsetDateTime,
@@ -173,6 +168,7 @@ mod tests {
                                 GateResult { status: GateStatus::Pass, failures: vec![] }
                             },
                             baseline_epoch: 0,
+                            failed_checks: vec![],
                         })),
                     )
                     .unwrap();
@@ -238,11 +234,11 @@ mod tests {
         let mut state = generation_with(&[], 100);
         state.generations.get_mut("g1").unwrap().budget.max_seconds = 60;
         let opened = OffsetDateTime::parse(&state.generations["g1"].opened_at, &Rfc3339).unwrap();
-        assert_eq!(stop_reason(&state, "g1", opened + Duration::seconds(59), None), None);
-        assert_eq!(
-            stop_reason(&state, "g1", opened + Duration::seconds(61), None),
-            Some(CloseReason::Budget)
-        );
+        assert_eq!(stop_reason(&state, "g1", opened, None), None);
+        state.generations.get_mut("g1").unwrap().spent_seconds = 59.0;
+        assert_eq!(stop_reason(&state, "g1", opened, None), None);
+        state.generations.get_mut("g1").unwrap().spent_seconds = 61.0;
+        assert_eq!(stop_reason(&state, "g1", opened, None), Some(CloseReason::Budget));
         assert_eq!(stop_reason(&state, "missing", opened, None), None);
     }
 
@@ -332,6 +328,7 @@ mod tests {
         event.at = (opened_at + Duration::seconds(10)).format(&Rfc3339).unwrap();
         let closed = {
             let mut state = open.clone();
+            state.generations.get_mut("g1").unwrap().spent_seconds = 10.0;
             fold::apply(&mut state, &event).unwrap();
             state
         };

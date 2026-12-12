@@ -1,17 +1,19 @@
 //! Lab operations: open a generation, measure a baseline, evaluate a candidate, promote a keeper.
 use std::path::{Path, PathBuf};
-use harness_core::event::{ BaselineMeasured, CandidateMeasured, CandidateProposed, CandidateVerdict, Event, EventBody,
+use std::collections::BTreeMap;
+use harness_core::event::{ BaselineMeasured, BudgetSpent, CandidateMeasured, CandidateProposed, CandidateVerdict, Event, EventBody,
     GenerationClosed, GenerationOpened, ProposalRefused, };
+use harness_core::blob::BlobStore;
 use harness_core::hash;
 use harness_core::judge::{self, BaselineStats, Judgment};
 use harness_core::result::{GateStatus, Metric};
-use harness_core::state::{ Candidate, CandidateStatus, CloseReason, Generation, GenerationStatus,
+use harness_core::state::{ Candidate, CandidateStatus, CloseReason, FailedCheck, Generation, GenerationStatus,
     State, TransformClass, Verdict, };
 use harness_core::{Error, Result};
 use uuid::Uuid;
 use crate::git;
 use crate::lab::Lab;
-use crate::measure::{self, BaselineOutcome, Outcome};
+use crate::measure::{self, BaselineMeasurement, BaselineOutcome, Evidence, Outcome};
 use crate::rules;
 use crate::spec::{Network, ObjectiveSpec, Spec};
 use time::OffsetDateTime;
@@ -46,35 +48,49 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
         archive(&lab, &latest.id)?; }
     if spec_path != lab.spec() { std::fs::copy(spec_path, lab.spec())?; }
     git::clone_at(subject, &lab.work(), &spec.generation.base_commit)?;
-    // Epoch zero is measured before anything is recorded: a baseline that crashes, is invalid,
-    // or already meets `objective.target` leaves no open generation behind, so the same lab
-    // directory can be opened again with a different target (harness-design.md 7).
-    let measured = match measure::baseline(&spec, &lab.work(), &lab.blobs())? {
-        BaselineOutcome::Measured(measured) => measured,         BaselineOutcome::Crash { reason, .. } => {
-            return Err(Error::Runner(format!("baseline crashed: {reason}"))); }
-        BaselineOutcome::Invalid { reason, .. } => { return Err(Error::Runner(format!("baseline invalid: {reason}"))); }
-    };
+    let generation = format!("gen-{}", Uuid::new_v4().simple());
+    let mut zero: Option<(BaselineMeasurement, f64)> = None;
     if let Some(target) = spec.objective.target {
-        let value = measured .metrics .iter() .find(|metric| metric.name == spec.objective.metric)
+        let baseline_at = std::time::Instant::now();
+        let measured = match measure::baseline(&spec, &lab.work(), &lab.blobs())? {
+            BaselineOutcome::Measured(measured) => measured,
+            BaselineOutcome::Crash { reason, .. } => {
+                return Err(Error::Runner(format!("baseline crashed: {reason}")));
+            }
+            BaselineOutcome::Invalid { reason, .. } => {
+                return Err(Error::Runner(format!("baseline invalid: {reason}")));
+            }
+        };
+        let value = measured
+            .metrics
+            .iter()
+            .find(|metric| metric.name == spec.objective.metric)
             .map(|metric| metric.value);
         if value.is_some_and(|value| rules::reaches(value, target, spec.objective.direction)) {
-            // Nothing was recorded: undo the clone so the lab is ready for another `init`.
             std::fs::remove_dir_all(lab.work())?;
-            return Err(Error::Runner(format!( "baseline {} already meets objective.target {}",
-                value.unwrap(),                 target ))); } }
-    let generation = format!("gen-{}", Uuid::new_v4().simple());
+            return Err(Error::Runner(format!(
+                "baseline {} already meets objective.target {}",
+                value.unwrap(),
+                target
+            )));
+        }
+        zero = Some((measured, baseline_at.elapsed().as_secs_f64()));
+    }
     lab.append(         &mut state,         Event::with_generation(             Some(generation.clone()),
-            EventBody::GenerationOpened(GenerationOpened {
-                id: generation.clone(),                 class: spec.generation.class, spec_hash,
-                oracle_hash: hash::hash_parts(&[("oracle", &serde_json::to_vec(&spec.oracle)?)]),
-                gate_hash: hash::hash_parts(&[("gate", &serde_json::to_vec(&spec.gate)?)]),
-                base_commit: spec.generation.base_commit.clone(),
-                budget: spec.generation.budget.clone(),                 scope: spec.generation.scope.clone(),
-            }),         )?,     )?;
-    lab.append(         &mut state,         Event::with_generation(             Some(generation.clone()),
+        EventBody::GenerationOpened(GenerationOpened {
+            id: generation.clone(),                 class: spec.generation.class, spec_hash,
+            oracle_hash: hash::hash_parts(&[("oracle", &serde_json::to_vec(&spec.oracle)?)]),
+            gate_hash: hash::hash_parts(&[("gate", &serde_json::to_vec(&spec.gate)?)]),
+            base_commit: spec.generation.base_commit.clone(),
+            budget: spec.generation.budget.clone(),                 scope: spec.generation.scope.clone(),
+        }),         )?,     )?;
+    if let Some((measured, spent)) = zero {
+        charge(&lab, &mut state, spent)?;
+        lab.append(         &mut state,         Event::with_generation(             Some(generation.clone()),
             EventBody::BaselineMeasured(BaselineMeasured { epoch: 0,                 reps: spec.objective.reps,
                 metrics: measured.metrics,                 mad: measured.mad,
                 model_state: spec.model_state(),             }),         )?,     )?;
+    }
     Ok(Opened { generation, base: spec.generation.base_commit }) }
 /// Re-measure the baseline at a new epoch. Old verdicts keep their original epoch.
 pub fn baseline(spec_path: &Path, lab_root: &Path) -> Result<u32> { let (spec, _) = Spec::load(spec_path)?;
@@ -86,7 +102,9 @@ pub fn baseline(spec_path: &Path, lab_root: &Path) -> Result<u32> { let (spec, _
     Ok(epoch) }
 fn measure_baseline(spec: &Spec, lab: &Lab, state: &mut State, epoch: u32) -> Result<()> { require_clean_work(lab)?;
     let blobs = lab.blobs();
+    let started = std::time::Instant::now();
     let outcome = measure::baseline(spec, &lab.work(), &blobs)?;
+    charge(lab, state, started.elapsed().as_secs_f64())?;
     match outcome { BaselineOutcome::Measured(measured) => { let generation = open_generation(state)?.id.clone();
             lab.append(                 state,                 Event::with_generation(
                     Some(generation),                     EventBody::BaselineMeasured(BaselineMeasured {
@@ -96,6 +114,20 @@ fn measure_baseline(spec: &Spec, lab: &Lab, state: &mut State, epoch: u32) -> Re
             Ok(()) }
         BaselineOutcome::Crash { reason, .. } => Err(Error::Runner(format!("baseline crashed: {reason}"))),
         BaselineOutcome::Invalid { reason, .. } => Err(Error::Runner(format!("baseline invalid: {reason}"))), } }
+fn charge(lab: &Lab, state: &mut State, seconds: f64) -> Result<()> {
+    let Some(generation) = state.current_generation.clone() else { return Ok(()); };
+    lab.append(state, Event::with_generation(Some(generation), EventBody::BudgetSpent(BudgetSpent { seconds }))?) }
+fn parse_failed_checks(blobs: &BlobStore, evidence: &Evidence) -> Vec<FailedCheck> {
+    let stdout = evidence.oracle_stdout.first()
+        .and_then(|digest| blobs.get(digest).ok())
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let mut checks: BTreeMap<String, String> = BTreeMap::new();
+    for line in stdout.lines() {
+        let Some(rest) = line.strip_prefix("FAIL ") else { continue };
+        if let Some((name, reason)) = rest.split_once(' ') {
+            checks.entry(name.to_string()).or_insert_with(|| reason.to_string()); } }
+    checks.into_iter().map(|(name, reason)| FailedCheck { name, reason }).collect() }
 #[derive(Debug)]
 pub struct Evaluation { pub candidate: String,     pub verdict: Verdict,     pub reason: Option<String>,
     /// Set when a stop rule closed the generation with this verdict (harness-design.md 7).
@@ -107,7 +139,7 @@ pub fn evaluate(spec_path: &Path, lab_root: &Path, commit: Option<&str>) -> Resu
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
     let link = Link { parent: state.frontier.clone(), revises: None, base: generation.base_commit.clone() };
-    run_candidate(&spec, &lab, &mut state, commit, link, None, true) }
+    run_candidate(&spec, &lab, &mut state, commit, link, None, true, true) }
 /// harness-design.md 8.3 "revision を提案": a new candidate whose parent and `revises` are the
 /// candidate waiting in `revise`. Without `revises`, exactly one candidate must await a revision
 /// (in `revise` and not revised yet).
@@ -126,7 +158,7 @@ pub fn revise(     spec_path: &Path,     lab_root: &Path,     commit: Option<&st
             "candidate {} is not awaiting a revision (status {:?})", target.id, target.status ))); }
     let link = Link { parent: Some(target.id.clone()),         revises: Some(target.id.clone()),
         base: target.commit.clone(),     };
-    run_candidate(&spec, &lab, &mut state, commit, link, None, true) }
+    run_candidate(&spec, &lab, &mut state, commit, link, None, true, true) }
 /// What `harness propose` records and prints: the candidate plus its commit and prompt.
 #[derive(Debug)]
 pub struct Proposal {
@@ -171,7 +203,7 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
-    let (_epoch, baseline) = prelude(&lab, &mut state, &generation, &spec, true)?;
+    let (generation, _epoch, baseline) = prelude(&lab, &mut state, &generation, &spec, true)?;
     require_clean_work(&lab)?;
     // The parent: the candidate awaiting a revision, else the frontier, else the base.
     let link = proposal_link(&state, &generation)?;
@@ -185,13 +217,18 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
     std::fs::create_dir_all(&worker)?;
     let earlier = state.candidates_of(&generation.id);
     let revises = link.revises.as_deref().and_then(|id| earlier.iter().copied().find(|other| other.id == id));
+    let failed = earlier.iter().rev().find(|candidate| candidate.gate.is_some())
+        .map(|candidate| candidate.failed_checks.as_slice()).unwrap_or(&[]);
     let prompt = crate::worker::prompt(&crate::worker::Projection {
         candidate: &candidate,         work: &work,         metric: &spec.objective.metric,
         direction: spec.objective.direction,         baseline: baseline.median,
-        scope: &generation.scope.current,         task: task.as_deref(),         earlier: &earlier, revises,     });
+        scope: &generation.scope.current,         task: task.as_deref(),         earlier: &earlier, revises,
+        failed_checks: failed,     });
     let prompt_path = worker.join("prompt.md");
     std::fs::write(&prompt_path, &prompt)?;
+    let worker_at = std::time::Instant::now();
     let run = crate::worker::run(proposer, &work, &prompt)?;
+    charge(&lab, &mut state, worker_at.elapsed().as_secs_f64())?;
     // Everything between the worker's exit and the recording of the candidate cleans up after
     // itself (harness-design.md 8.6): repository files first, then the edits.
     let parent = link.base.clone();
@@ -208,7 +245,7 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
         // The stop rules do not run here: they applied before the worker, and apply again only
         // after the recording and the measurement — a candidate whose worker finished is never
         // lost to the clock.
-        let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false)?;
+        let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false, true)?;
         Ok(Proposal { candidate: evaluation.candidate,             commit,             verdict: evaluation.verdict,
             reason: evaluation.reason,             closed: evaluation.closed,             prompt: prompt_path, }) })();
     match proposed { Ok(proposal) => Ok(proposal),         Err(error) => {
@@ -244,6 +281,14 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
     while stopped.is_none() { let state = lab.state()?;
         let generation = loop_generation(&state);
         generation_id = generation.map(|generation| generation.id.clone());
+        if state.current_generation.is_none() {
+            closed = generation.and_then(|generation| generation.close_reason);
+            stopped = Some(rules::LoopStop::Closed);
+            break; }
+        if let Some(proposal) = resume(spec_path, lab_root)? { results.push(proposal_json(&proposal));
+            runs += 1;
+            refusals = 0;
+            continue; }
         if let Some(reason) = rules::loop_stop(&state, runs, refusals, run_limit) {
             closed = generation.and_then(|generation| generation.close_reason);
             stopped = Some(reason);
@@ -255,13 +300,61 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
             Err(ProposeError::Refused(message)) => { results.push(serde_json::json!({ "refusal": message }));
                 runs += 1;
                 refusals += 1;
-                // A refusal records nothing, so the state above is still exact: sleep only
-                // when the loop goes on (it never sleeps once it has stopped).
+                close_when_budget_spent(spec_path, lab_root)?;
+                let state = lab.state()?;
+                if state.current_generation.is_none() {
+                    closed = loop_generation(&state).and_then(|generation| generation.close_reason);
+                    stopped = Some(rules::LoopStop::Budget);
+                    break; }
                 if wait_sec > 0 && rules::loop_stop(&state, runs, refusals, run_limit).is_none() {
                     std::thread::sleep(std::time::Duration::from_secs(wait_sec)); } }
             Err(ProposeError::Other(error)) => return Err(error),         } }
     Ok(LoopRun { generation: generation_id, stopped: stopped.expect("the loop always records a stop"),
         runs,         results,         closed,     }) }
+fn close_when_budget_spent(spec_path: &Path, lab_root: &Path) -> Result<()> {
+    let (spec, _) = Spec::load(spec_path)?;
+    let lab = Lab::new(lab_root);
+    let mut state = lab.state()?;
+    let Some(generation) = state.current_generation.clone() else { return Ok(()); };
+    let spent = rules::stop_reason(&state, &generation, OffsetDateTime::now_utc(), Some(&spec.objective))
+        == Some(CloseReason::Budget);
+    if spent && !rules::keep_awaits_promotion(&state, &generation) {
+        close(&lab, &mut state, &generation, CloseReason::Budget)?; }
+    Ok(()) }
+fn resume(spec_path: &Path, lab_root: &Path) -> Result<Option<Proposal>> {
+    let (spec, _) = Spec::load(spec_path)?;
+    let lab = Lab::new(lab_root);
+    let mut state = lab.state()?;
+    let generation = open_generation(&state)?.clone();
+    let pending = state .candidates_of(&generation.id) .into_iter()
+        .filter(|candidate| matches!(candidate.status, CandidateStatus::Proposed | CandidateStatus::Measured))
+        .min_by_key(|candidate| candidate.seq).cloned();
+    let Some(target) = pending else { return Ok(None); };
+    let commit = target.commit.clone();
+    let prompt = lab.worker(&target.id).join("prompt.md");
+    if target.status == CandidateStatus::Proposed {
+        narrate(format!("run: measuring the unmeasured candidate {}", target.id));
+        let link = Link { parent: target.parent.clone(), revises: target.revises.clone(), base: commit.clone() };
+        let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(target.id.clone()), false, false)?;
+        return Ok(Some(Proposal { candidate: evaluation.candidate, commit, verdict: evaluation.verdict,
+            reason: evaluation.reason, closed: evaluation.closed, prompt })); }
+    if target.status == CandidateStatus::Measured {
+        narrate(format!("run: judging the unjudged candidate {}", target.id));
+        let (_, baseline) = baseline_stats(&generation, &spec)?;
+        let value = objective_value(&target.metrics, &spec.objective.metric)?;
+        let gate = target.gate.clone().ok_or_else(|| Error::State(format!(
+            "candidate {} has no measurement to judge", target.id )))?;
+        let verdict = judge::decide(baseline, value, spec.objective.direction, &gate,
+            Judgment { reps: spec.objective.reps, min_effect: spec.objective.min_effect,
+                max_relative_spread: spec.objective.max_relative_spread, target: spec.objective.target });
+        let verdict_at = std::time::Instant::now();
+        lab.append(&mut state, Event::with_generation(Some(generation.id.clone()),
+            EventBody::CandidateVerdict(CandidateVerdict { id: target.id.clone(), verdict }))?)?;
+        narrate(format!("candidate_verdict {} {verdict:?}", target.id));
+        charge(&lab, &mut state, verdict_at.elapsed().as_secs_f64())?;
+        let closed = close_if_stopped(&lab, &mut state, &spec.objective)?;
+        return Ok(Some(Proposal { candidate: target.id.clone(), commit, verdict, reason: None, closed, prompt })); }
+    Ok(None) }
 /// The generation the loop watches: the open one, else the latest closed one.
 fn loop_generation(state: &State) -> Option<&Generation> {
     state .current_generation .as_ref() .and_then(|id| state.generations.get(id))
@@ -319,19 +412,33 @@ fn proposal_link(state: &State, generation: &Generation) -> Result<Link> {
 /// candidate is recorded and measured — a candidate whose worker finished is never lost to the
 /// clock.
 fn prelude(     lab: &Lab,     state: &mut State,     generation: &Generation,     spec: &Spec,
-    apply_stop_rules: bool, ) -> Result<(u32, BaselineStats)> {
+    apply_stop_rules: bool, ) -> Result<(Generation, u32, BaselineStats)> {
     if apply_stop_rules && let Some(reason) = close_if_stopped(lab, state, &spec.objective)? {
         return Err(Error::Runner(format!("generation closed ({reason:?}); open a new one"))); }
-    let measured = baseline_stats(generation, spec)?;
-    if !measured.1.is_valid(Judgment { reps: spec.objective.reps,         min_effect: spec.objective.min_effect,
-        max_relative_spread: spec.objective.max_relative_spread,     }) {
+    if generation.baseline_epochs.is_empty() {
+        require_clean_work(lab)?;
+        let head = git::head(&lab.work())?;
+        if head != spec.generation.base_commit {
+            git::run(&lab.work(), &[
+                "checkout", "--quiet", "--detach", &spec.generation.base_commit,
+            ])?; }
+        let measured = measure_baseline(spec, lab, state, 0);
+        if head != spec.generation.base_commit {
+            git::run(&lab.work(), &["checkout", "--quiet", "--detach", &head])?; }
+        measured?; }
+    let generation = open_generation(state)?.clone();
+    let measured = baseline_stats(&generation, spec)?;
+    let (epoch, baseline) = measured;
+    if !baseline.is_valid(Judgment { reps: spec.objective.reps,         min_effect: spec.objective.min_effect,
+        max_relative_spread: spec.objective.max_relative_spread, target: spec.objective.target,     }) {
         return Err(Error::Runner("oracle is invalid: baseline spread exceeds the limit".into())); }
-    Ok(measured) }
+    Ok((generation, epoch, baseline)) }
 /// `named` is the id already given to a worker (`propose`); None picks a fresh one.
 fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     commit: Option<&str>,
-    link: Link,     named: Option<String>,     apply_stop_rules: bool, ) -> Result<Evaluation> {
+    link: Link,     named: Option<String>,     apply_stop_rules: bool,     records_proposal: bool,
+) -> Result<Evaluation> {
     let generation = open_generation(state)?.clone();
-    let (epoch, baseline) = prelude(lab, state, &generation, spec, apply_stop_rules)?;
+    let (generation, epoch, baseline) = prelude(lab, state, &generation, spec, apply_stop_rules)?;
     require_clean_work(lab)?;
     if let Some(commit) = commit { verify_commit(&lab.work(), commit)?;
         git::run(&lab.work(), &["checkout", "--quiet", "--detach", commit])?; }
@@ -340,34 +447,41 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
     if !git::is_ancestor(&lab.work(), &link.base, &commit)? {
         return Err(Error::Runner(format!("candidate {commit} is not a descendant of {}", link.base))); }
     let candidate = named.unwrap_or_else(|| format!("cand-{}", Uuid::new_v4().simple()));
-    lab.append(         state,         Event::with_generation(             Some(generation.id.clone()),
+    if records_proposal {
+        lab.append(         state,         Event::with_generation(             Some(generation.id.clone()),
             EventBody::CandidateProposed(CandidateProposed {
                 id: candidate.clone(),                 commit: commit.clone(),
                 parent: link.parent,                 revises: link.revises,             }),         )?, )?;
-    narrate(format!("candidate_proposed {candidate}"));
+        narrate(format!("candidate_proposed {candidate}")); }
+    let measured_at = std::time::Instant::now();
     let outcome = measure::measure(spec, &lab.work(), &lab.blobs())?;
-    let (verdict, reason) = match outcome { Outcome::Measured(measured) => {
+    let measured_seconds = measured_at.elapsed().as_secs_f64();
+    let judgment = Judgment { reps: spec.objective.reps,         min_effect: spec.objective.min_effect,
+        max_relative_spread: spec.objective.max_relative_spread, target: spec.objective.target };
+    let (verdict, reason, _) = match outcome { Outcome::Measured(measured) => {
             let value = objective_value(&measured.result.metrics, &spec.objective.metric)?;
             let verdict = judge::decide(                 baseline,                 value,
-                spec.objective.direction,                 &measured.result.gate,                 Judgment {
-                    reps: spec.objective.reps,                     min_effect: spec.objective.min_effect,
-                    max_relative_spread: spec.objective.max_relative_spread,                 },             );
+                spec.objective.direction,                 &measured.result.gate,                 judgment,             );
             // harness-design.md 4: a gate failure is revised until the cap, then it is final.
             let verdict = match verdict { Verdict::RejectGate
                     if state.revision_depth(&candidate) < generation.budget.revision_cap as usize => { Verdict::Revise }
                 other => other,             };
+            let failed_checks = parse_failed_checks(&lab.blobs(), &measured.evidence);
+            charge(lab, state, measured_seconds)?;
             lab.append(                 state,                 Event::with_generation(
                     Some(generation.id.clone()), EventBody::CandidateMeasured(CandidateMeasured {
                         id: candidate.clone(), metrics: measured.result.metrics.clone(),
                         gate: measured.result.gate.clone(),                         baseline_epoch: epoch,
-                    }),                 )?,             )?;
+                        failed_checks: failed_checks.clone(),                     }),                 )?,             )?;
             narrate(format!("candidate_measured {candidate}"));
-            (verdict, None) }
-        Outcome::Crash { reason, .. } => (Verdict::Crash, Some(reason)),
-        Outcome::Invalid { reason, .. } => (Verdict::Invalid, Some(reason)),     };
+            (verdict, None, failed_checks) }
+        Outcome::Crash { reason, .. } => { charge(lab, state, measured_seconds)?; (Verdict::Crash, Some(reason), Vec::new()) }
+        Outcome::Invalid { reason, .. } => { charge(lab, state, measured_seconds)?; (Verdict::Invalid, Some(reason), Vec::new()) }     };
+    let verdict_at = std::time::Instant::now();
     lab.append(         state,         Event::with_generation(             Some(generation.id.clone()),
             EventBody::CandidateVerdict(CandidateVerdict { id: candidate.clone(), verdict }),         )?, )?;
     narrate(format!("candidate_verdict {candidate} {verdict:?}"));
+    charge(lab, state, verdict_at.elapsed().as_secs_f64())?;
     let closed = close_if_stopped(lab, state, &spec.objective)?;
     Ok(Evaluation { candidate, verdict, reason, closed }) }
 /// Promote the current frontier. Tune is automatic; optimize needs an explicit approval.
@@ -401,7 +515,9 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
     if was_open { require_clean_work(&lab)?; }
     else if !git::is_clean(&code)? {
         return Err(Error::Runner("the archived code has uncommitted changes".into())); }
+    let promotion_at = std::time::Instant::now();
     let outcome = measure::measure(&spec, &code, &lab.blobs())?;
+    if was_open { charge(&lab, &mut state, promotion_at.elapsed().as_secs_f64())?; }
     match outcome { Outcome::Measured(measured) => { if measured.result.gate.status != GateStatus::Pass {
                 return Err(Error::Runner("promotion gate failed; candidate returned to the lab".into())); }
             let (_, baseline) = baseline_stats(&generation, &spec)?;
@@ -409,7 +525,8 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
             let verdict = judge::decide(                 baseline,                 value,
                 spec.objective.direction,                 &measured.result.gate,                 Judgment {
                     reps: spec.objective.reps,                     min_effect: spec.objective.min_effect,
-                    max_relative_spread: spec.objective.max_relative_spread,                 },             );
+                    max_relative_spread: spec.objective.max_relative_spread,
+                    target: spec.objective.target,                 },             );
             if verdict != Verdict::Keep { return Err(Error::Runner(
                     "candidate no longer clears the objective; promotion stopped".into(), )); } }
         Outcome::Crash { reason, .. } => {
@@ -700,7 +817,7 @@ mod tests {
         assert_eq!(opened.base, base);
         let state = Lab::new(&lab).state().unwrap();
         assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
-        assert_eq!(state.generations[&opened.generation].baseline_epochs.len(), 1);
+        assert_eq!(state.generations[&opened.generation].baseline_epochs.len(), 0);
 
         // A candidate that halves the metric.
         let work = Lab::new(&lab).work();

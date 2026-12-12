@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 use crate::result::{GateResult, Metric};
-use crate::state::{Budget, CloseReason, ModelState, Scope, TransformClass, Verdict};
+use crate::state::{Budget, CloseReason, FailedCheck, ModelState, Scope, TransformClass, Verdict};
 use crate::Result;
 pub const EVENT_SCHEMA_VERSION: u32 = 1;
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -17,7 +17,7 @@ pub struct Event { pub schema_version: u32,     pub event_id: String,     pub at
 pub enum EventBody { GenerationOpened(GenerationOpened),     GenerationClosed(GenerationClosed),
     BaselineMeasured(BaselineMeasured),     CandidateProposed(CandidateProposed),
     CandidateMeasured(CandidateMeasured),     CandidateVerdict(CandidateVerdict),
-    ScopeChanged(ScopeChanged),     ProposalRefused(ProposalRefused), }
+    BudgetSpent(BudgetSpent),     ScopeChanged(ScopeChanged),     ProposalRefused(ProposalRefused), }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationOpened {
@@ -41,7 +41,12 @@ pub struct CandidateProposed { pub id: String,     pub commit: String,
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateMeasured {
-    pub id: String,     pub metrics: Vec<Metric>,     pub gate: GateResult,     pub baseline_epoch: u32, }
+    pub id: String,     pub metrics: Vec<Metric>,     pub gate: GateResult,     pub baseline_epoch: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_checks: Vec<FailedCheck>, }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetSpent { pub seconds: f64, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateVerdict { pub id: String,     pub verdict: Verdict, }

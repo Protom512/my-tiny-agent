@@ -18,12 +18,11 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
                     base_commit: payload.base_commit.clone(),                     baseline_epochs: Vec::new(),
                     budget: payload.budget.clone(),                     scope: payload.scope.clone(),
                     close_reason: None,                     opened_at: event.at.clone(),
-                    closed_at: None,                     refusals: 0,                     last_refusal: None,                 },             );
+                    closed_at: None,                     refusals: 0,                     last_refusal: None,
+                    spent_seconds: 0.0,                 },             );
             // harness-design.md 9.3: a new generation resets the frontier.
             state.frontier = None; }
         EventBody::GenerationClosed(payload) => { let generation = open_generation_mut(state, event)?;
-            if generation.baseline_epochs.is_empty() { return Err(crate::Error::State(
-                    "cannot close a generation before a baseline measurement".into(), )); }
             generation.status = GenerationStatus::Closed;
             generation.close_reason = Some(payload.reason);
             generation.closed_at = Some(event.at.clone());
@@ -57,7 +56,8 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
                     commit: payload.commit.clone(),                     parent: payload.parent.clone(),
                     revises: payload.revises.clone(),                     status: CandidateStatus::Proposed,
                     metrics: Vec::new(),                     gate: None,
-                    baseline_epoch: None,                     seq,                 },             ); }
+                    baseline_epoch: None,                     seq,
+                    failed_checks: Vec::new(),                 },             ); }
         EventBody::CandidateMeasured(payload) => { open_generation(state, event)?;
             let generation_id = event.generation.clone().expect("checked");
             let generation = state.generations.get(&generation_id).expect("checked");
@@ -67,9 +67,12 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
             if candidate.status != CandidateStatus::Proposed { return Err(crate::Error::State(format!(
                     "candidate {} is not awaiting measurement", payload.id ))); }
             candidate.metrics = payload.metrics.clone();
+            candidate.failed_checks = payload.failed_checks.clone();
             candidate.gate = Some(payload.gate.clone());
             candidate.baseline_epoch = Some(payload.baseline_epoch);
             candidate.status = CandidateStatus::Measured; }
+        EventBody::BudgetSpent(payload) => { let generation = open_generation_mut(state, event)?;
+            generation.spent_seconds += payload.seconds; }
         EventBody::CandidateVerdict(payload) => { let generation = open_generation(state, event)?;
             let generation_id = event.generation.clone().expect("checked");
             let verdict = payload.verdict;
@@ -197,6 +200,7 @@ mod tests {
                     }],
                     gate: GateResult { status: GateStatus::Pass, failures: vec![] },
                     baseline_epoch: 0,
+                    failed_checks: Vec::new(),
                 }),
             )
             .unwrap(),

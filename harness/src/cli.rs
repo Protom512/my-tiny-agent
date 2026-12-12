@@ -45,6 +45,15 @@ pub fn parse_args(args: &[String], values: &[&str], flags: &[&str]) -> Result<Pa
 fn count(parsed: &Parsed, name: &str, minimum: u64) -> Result<Option<u64>, String> {
     match parsed.value(name).map(|value| value.parse::<u64>()) { Some(Ok(count)) if count >= minimum => Ok(Some(count)),
         Some(_) => Err(format!("{name} needs a whole number of {minimum} or more")), None => Ok(None),     } }
+fn one_positional(parsed: &Parsed, lab: &str, command: &str) -> Result<String, ExitCode> {
+    if parsed.positionals.len() == 1 { return Ok(lab.to_string()); }
+    match parsed.positionals.get(1) {
+        Some(extra) => Err(usage_error(&format!(
+            "harness {command} takes one lab; {extra} is an extra argument"))),
+        None => Err(usage_error(&format!("usage: harness {command} <lab>"))),     } }
+fn lab_of(lab: &str) -> Result<(), Error> {
+    if Path::new(lab).join("spec.json").is_file() { Ok(()) } else {
+        Err(Error::Runner(format!("{lab} is not a lab: it holds no spec.json"))) } }
 pub(crate) fn usage_error(message: &str) -> ExitCode { eprintln!("harness: {message}");
     ExitCode::from(2) }
 fn lab_command(     args: &[String],     command: &str,     values: &[&str],     flags: &[&str],
@@ -124,7 +133,9 @@ pub fn run_command(args: &[String]) -> HResult<ExitCode> {
     let (runs, wait) = match (count(&parsed, "--runs", 1), count(&parsed, "--wait", 0)) {
         (Ok(runs), Ok(wait)) => (runs, wait),
         (Err(message), _) | (_, Err(message)) => return Ok(usage_error(&message)),     };
+    let lab = match one_positional(&parsed, &lab, "run") { Ok(lab) => lab, Err(code) => return Ok(code) };
     let task = task_of(&parsed, &lab).map_err(Error::Runner)?;
+    lab_of(&lab)?;
     let outcome = operations::loop_propose(         &spec_of(&lab),         Path::new(&lab),         &task,
         runs.map(|count| count as usize),         wait.unwrap_or(0),     )?;
     let stopped = match outcome.stopped { LoopStop::Closed => "closed", LoopStop::Budget => "budget",
@@ -158,7 +169,10 @@ pub fn close_command(args: &[String]) -> HResult<ExitCode> { let (_parsed, lab) 
     print_json(&serde_json::json!({ "generation": closed.generation, "reason": closed.reason, "archive": closed.archive,
     }))?;
     Ok(ExitCode::SUCCESS) }
-pub fn status_command(args: &[String]) -> HResult<ExitCode> { let (_parsed, lab) = lab!(args, "status", &[], &[]);
+pub fn status_command(args: &[String]) -> HResult<ExitCode> {
+    let (parsed, lab) = lab!(args, "status", &[], &[]);
+    let lab = match one_positional(&parsed, &lab, "status") { Ok(lab) => lab, Err(code) => return Ok(code) };
+    lab_of(&lab)?;
     let summary = report::report(Path::new(&lab))?;
     print_json(&summary)?;
     report::write_document(Path::new(&lab), &summary)?;

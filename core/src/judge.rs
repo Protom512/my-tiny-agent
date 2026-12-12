@@ -5,10 +5,17 @@ pub const DEFAULT_REPS: u32 = 5;
 pub const DEFAULT_MIN_EFFECT: f64 = 0.02;
 pub const DEFAULT_MAX_RELATIVE_SPREAD: f64 = 0.10;
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Judgment { pub reps: u32,     pub min_effect: f64,     pub max_relative_spread: f64, }
+pub struct Judgment { pub reps: u32,     pub min_effect: f64,     pub max_relative_spread: f64,
+    /// The objective's target: reaching it keeps a candidate whatever the improvement is.
+    pub target: Option<f64>, }
 impl Default for Judgment { fn default() -> Self { Self {
             reps: DEFAULT_REPS,             min_effect: DEFAULT_MIN_EFFECT,
-            max_relative_spread: DEFAULT_MAX_RELATIVE_SPREAD,         } } }
+            max_relative_spread: DEFAULT_MAX_RELATIVE_SPREAD,             target: None,         } } }
+/// The improvement a keep needs over a baseline of `median` and `mad` (harness-design.md 7).
+pub fn keep_threshold(median: f64, mad: f64, min_effect: f64) -> f64 {
+    (min_effect * median.abs()).max(3.0 * mad) }
+fn reaches(value: f64, target: f64, direction: Direction) -> bool { match direction {
+        Direction::Lower => value <= target, Direction::Higher => value >= target, } }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BaselineStats { pub median: f64,     pub mad: f64, }
 impl BaselineStats { /// Median and median absolute deviation of one metric's baseline repetitions.
@@ -30,15 +37,17 @@ pub fn median_absolute_deviation(values: &[f64], center: f64) -> f64 {
 /// Follows the metric's declared direction.
 pub fn improvement(baseline: BaselineStats, candidate: f64, direction: Direction) -> f64 { match direction {
         Direction::Lower => baseline.median - candidate, Direction::Higher => candidate - baseline.median,     } }
-/// A keep needs the objective improvement above `max(min_effect * |median|, 3 * MAD)` and a
-/// passing gate. Gate failure takes precedence over metric rejection. An invalid baseline
-/// cannot decide.
+/// A keep needs the objective improvement above `max(min_effect * |median|, 3 * MAD)`, or the
+/// candidate at the objective's target. Gate failure takes precedence over metric rejection. An
+/// invalid baseline cannot decide.
 pub fn decide(     baseline: BaselineStats,     candidate: f64,     direction: Direction,
     gate: &GateResult,     judgment: Judgment, ) -> Verdict { if !baseline.is_valid(judgment) { return Verdict::Invalid;
     }
     if gate.status == GateStatus::Fail { return Verdict::RejectGate; }
-    let threshold = (judgment.min_effect * baseline.median.abs()).max(3.0 * baseline.mad);
-    if improvement(baseline, candidate, direction) > threshold { Verdict::Keep } else { Verdict::RejectMetric } }
+    let threshold = keep_threshold(baseline.median, baseline.mad, judgment.min_effect);
+    if improvement(baseline, candidate, direction) > threshold { return Verdict::Keep; }
+    if judgment.target.is_some_and(|target| reaches(candidate, target, direction)) { return Verdict::Keep; }
+    Verdict::RejectMetric }
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,6 +98,16 @@ mod tests {
             Verdict::RejectMetric
         );
         assert_eq!(decide(baseline, 97.0, Direction::Lower, &gate, Judgment::default()), Verdict::Keep);
+    }
+
+    #[test]
+    fn reaching_the_target_is_kept_whatever_the_min_effect() {
+        let baseline = stats(&[100.0; 1]);
+        let gate = GateResult { status: GateStatus::Pass, failures: vec![] };
+        let judgment = Judgment { target: Some(98.0), ..Judgment::default() };
+        assert_eq!(decide(baseline, 98.0, Direction::Lower, &gate, judgment), Verdict::Keep);
+        let judgment = Judgment { target: Some(97.5), ..Judgment::default() };
+        assert_eq!(decide(baseline, 98.0, Direction::Lower, &gate, judgment), Verdict::RejectMetric);
     }
 
     #[test]
