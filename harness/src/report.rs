@@ -50,6 +50,7 @@ fn report_of_with(     state: &harness_core::state::State,     objective: Option
     let generation = generation.map(|generation| generation_report(state, &generation, now));
     Report { generation, stop_reason, state: state.clone() } }
 pub fn write_document(lab_root: &Path, summary: &Report) -> harness_core::Result<()> {
+    if !lab_root.is_dir() { return Ok(()); }
     std::fs::write(lab_root.join("state.json"), serde_json::to_string_pretty(summary)?)?;
     Ok(()) }
 pub fn write_state(lab_root: &Path) -> harness_core::Result<()> { write_document(lab_root, &report(lab_root)?) }

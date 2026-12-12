@@ -98,6 +98,7 @@ pub fn evaluate_command(args: &[String]) -> HResult<ExitCode> {
     let commit = parsed.value("--commit").map(str::to_string).or_else(|| parsed.positionals.get(1).cloned());
     let evaluation = operations::evaluate(&spec_of(&lab), Path::new(&lab), commit.as_deref())?;
     report::write_state(Path::new(&lab))?;
+    operations::flush_narration();
     print_json(&evaluation_json(&evaluation))?;
     Ok(ExitCode::SUCCESS) }
 pub fn propose_command(args: &[String]) -> HResult<ExitCode> {
@@ -113,6 +114,7 @@ pub fn propose_command(args: &[String]) -> HResult<ExitCode> {
         Err(operations::ProposeError::Other(error)) => return Err(error),
     };
     report::write_state(Path::new(&lab))?;
+    operations::flush_narration();
     print_json(&operations::proposal_json(&proposal))?;
     Ok(ExitCode::SUCCESS) }
 /// harness-design.md 8.3 "loop": propose until there is a reason to stop. Exactly one JSON
@@ -128,6 +130,7 @@ pub fn run_command(args: &[String]) -> HResult<ExitCode> {
     let stopped = match outcome.stopped { LoopStop::Closed => "closed", LoopStop::Budget => "budget",
         LoopStop::Runs => "runs", LoopStop::Refusals => "refusals", };
     report::write_state(Path::new(&lab))?;
+    operations::flush_narration();
     print_json(&serde_json::json!({ "generation": outcome.generation, "stopped": stopped, "runs": outcome.runs,
         "results": outcome.results, "closed": outcome.closed, "status": report::report(Path::new(&lab))?, }))?;
     Ok(match outcome.stopped {
@@ -138,6 +141,7 @@ pub fn revise_command(args: &[String]) -> HResult<ExitCode> {
     let revises = parsed.value("--revises").map(str::to_string);
     let evaluation = operations::revise(&spec_of(&lab), Path::new(&lab), commit.as_deref(), revises.as_deref())?;
     report::write_state(Path::new(&lab))?;
+    operations::flush_narration();
     print_json(&evaluation_json(&evaluation))?;
     Ok(ExitCode::SUCCESS) }
 pub fn promote_command(args: &[String]) -> HResult<ExitCode> {
