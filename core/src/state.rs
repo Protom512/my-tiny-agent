@@ -17,6 +17,7 @@ pub struct Generation { pub id: GenerationId,     pub status: GenerationStatus, 
     /// RFC3339 time of the `generationOpened` event. Derived from the log, never written to it.
     #[serde(default)]
     pub opened_at: String,     #[serde(default)]
+    pub closed_at: Option<String>,     #[serde(default)]
     pub refusals: u32,     #[serde(default)]
     pub last_refusal: Option<String>, }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

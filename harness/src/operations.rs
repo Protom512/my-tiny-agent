@@ -237,6 +237,7 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
             closed = generation.and_then(|generation| generation.close_reason);
             stopped = Some(reason);
             break; }
+        eprintln!("run {}: proposing a candidate", runs + 1);
         match propose(spec_path, lab_root, Some(task)) { Ok(proposal) => { results.push(proposal_json(&proposal));
                 runs += 1;
                 refusals = 0; }
@@ -332,6 +333,7 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
             EventBody::CandidateProposed(CandidateProposed {
                 id: candidate.clone(),                 commit: commit.clone(),
                 parent: link.parent,                 revises: link.revises,             }),         )?, )?;
+    eprintln!("candidate_proposed {candidate}");
     let outcome = measure::measure(spec, &lab.work(), &lab.blobs())?;
     let (verdict, reason) = match outcome { Outcome::Measured(measured) => {
             let value = objective_value(&measured.result.metrics, &spec.objective.metric)?;
@@ -348,11 +350,13 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
                         id: candidate.clone(), metrics: measured.result.metrics.clone(),
                         gate: measured.result.gate.clone(),                         baseline_epoch: epoch,
                     }),                 )?,             )?;
+            eprintln!("candidate_measured {candidate}");
             (verdict, None) }
         Outcome::Crash { reason, .. } => (Verdict::Crash, Some(reason)),
         Outcome::Invalid { reason, .. } => (Verdict::Invalid, Some(reason)),     };
     lab.append(         state,         Event::with_generation(             Some(generation.id.clone()),
             EventBody::CandidateVerdict(CandidateVerdict { id: candidate.clone(), verdict }),         )?, )?;
+    eprintln!("candidate_verdict {candidate} {verdict:?}");
     let closed = close_if_stopped(lab, state, &spec.objective)?;
     Ok(Evaluation { candidate, verdict, reason, closed }) }
 /// Promote the current frontier. Tune is automatic; optimize needs an explicit approval.

@@ -18,8 +18,10 @@ pub enum LoopStop { Closed,     Budget,     Runs,     Refusals, }
 /// Tokens are not counted: the proposer that would report them does not exist yet.
 pub fn budget_used(state: &State, generation: &Generation, now: OffsetDateTime) -> (usize, u64) {
     let iterations = state.candidates_of(&generation.id).len();
+    let at = generation .closed_at .as_deref()
+        .and_then(|closed| OffsetDateTime::parse(closed, &Rfc3339).ok()) .unwrap_or(now);
     let seconds = OffsetDateTime::parse(&generation.opened_at, &Rfc3339)
-        .map(|opened| (now - opened).whole_seconds().max(0) as u64) .unwrap_or(0);
+        .map(|opened| (at - opened).whole_seconds().max(0) as u64) .unwrap_or(0);
     (iterations, seconds) }
 /// Why the generation must close, or None while it may continue. `objective` carries the
 /// optional target rule; None keeps the budget and stall rules only.
@@ -308,17 +310,35 @@ mod tests {
             .unwrap();
             state
         };
-        // A closed generation, or a lab that never opened one, stops at once.
         assert_eq!(loop_stop(&closed, 0, 0, None), Some(Closed));
         assert_eq!(loop_stop(&State::default(), 0, 0, None), Some(Closed));
-        // An open generation goes on.
         assert_eq!(loop_stop(&open, 0, 0, None), None);
-        // The run limit comes before the refusals.
         assert_eq!(loop_stop(&open, 3, 3, Some(3)), Some(Runs));
         assert_eq!(loop_stop(&open, 5, REFUSAL_LIMIT, Some(5)), Some(Runs));
         assert_eq!(loop_stop(&open, 5, REFUSAL_LIMIT, None), Some(Refusals));
-        // Four refusals in a row are not enough; a run resets the count.
         assert_eq!(loop_stop(&open, 4, 4, None), None);
         assert_eq!(loop_stop(&open, 1, 0, None), None);
+    }
+
+    #[test]
+    fn a_closed_generation_counts_no_further_seconds() {
+        let open = generation_with(&[Verdict::Keep], 5);
+        let opened_at = OffsetDateTime::parse(&open.generations["g1"].opened_at, &Rfc3339).unwrap();
+        let mut event = Event::with_generation(
+            Some("g1".into()),
+            EventBody::GenerationClosed(GenerationClosed { reason: CloseReason::Human }),
+        )
+        .unwrap();
+        event.at = (opened_at + Duration::seconds(10)).format(&Rfc3339).unwrap();
+        let closed = {
+            let mut state = open.clone();
+            fold::apply(&mut state, &event).unwrap();
+            state
+        };
+        let generation = closed.generations.get("g1").unwrap();
+        let (_, at_close) = budget_used(&closed, generation, opened_at + Duration::seconds(10));
+        let (_, much_later) = budget_used(&closed, generation, opened_at + Duration::seconds(500));
+        assert_eq!(at_close, 10);
+        assert_eq!(much_later, 10);
     }
 }

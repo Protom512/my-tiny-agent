@@ -32,4 +32,12 @@ harness status lab
 ```
 
 When a generation closes, `harness status lab` says so, and the lab holds its
-events, its candidates, and the archive of the closed generation.
+state summary (`state.json`, the same document `status` prints), its events,
+its candidates, and the archive of the closed generation.
+
+When the generation closed with a keep at its frontier, land that keep on your
+repository with `promote`: run `harness promote lab --subject subject --approve`
+from the directory that holds the lab. The keep is measured once more before it
+merges, and an optimize generation lands only with your approval. A generation
+that closed without a keep has nothing to land, and `promote` refuses it and
+says so.

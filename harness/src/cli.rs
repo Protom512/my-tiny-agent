@@ -85,16 +85,19 @@ pub fn init_command(args: &[String]) -> HResult<ExitCode> {
     let subject = match parsed.value("--subject") {
         Some(subject) => subject.to_string(),         None => return Ok(usage_error(usage)),     };
     let opened = operations::init(Path::new(&spec), Path::new(&lab), Path::new(&subject))?;
+    report::write_state(Path::new(&lab))?;
     print_json(&serde_json::json!({ "generation": opened.generation, "base": opened.base, }))?;
     Ok(ExitCode::SUCCESS) }
 pub fn baseline_command(args: &[String]) -> HResult<ExitCode> { let (_parsed, lab) = lab!(args, "baseline", &[], &[]);
     let epoch = operations::baseline(&spec_of(&lab), Path::new(&lab))?;
+    report::write_state(Path::new(&lab))?;
     print_json(&serde_json::json!({ "epoch": epoch }))?;
     Ok(ExitCode::SUCCESS) }
 pub fn evaluate_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "evaluate", &["--commit"], &[]);
     let commit = parsed.value("--commit").map(str::to_string).or_else(|| parsed.positionals.get(1).cloned());
     let evaluation = operations::evaluate(&spec_of(&lab), Path::new(&lab), commit.as_deref())?;
+    report::write_state(Path::new(&lab))?;
     print_json(&evaluation_json(&evaluation))?;
     Ok(ExitCode::SUCCESS) }
 pub fn propose_command(args: &[String]) -> HResult<ExitCode> {
@@ -104,10 +107,12 @@ pub fn propose_command(args: &[String]) -> HResult<ExitCode> {
         Ok(proposal) => proposal,
         Err(operations::ProposeError::Refused(message)) => {
             eprintln!("harness: {message}");
+            let _ = report::write_state(Path::new(&lab));
             return Ok(ExitCode::FAILURE);
         }
         Err(operations::ProposeError::Other(error)) => return Err(error),
     };
+    report::write_state(Path::new(&lab))?;
     print_json(&operations::proposal_json(&proposal))?;
     Ok(ExitCode::SUCCESS) }
 /// harness-design.md 8.3 "loop": propose until there is a reason to stop. Exactly one JSON
@@ -122,6 +127,7 @@ pub fn run_command(args: &[String]) -> HResult<ExitCode> {
         runs.map(|count| count as usize),         wait.unwrap_or(0),     )?;
     let stopped = match outcome.stopped { LoopStop::Closed => "closed", LoopStop::Budget => "budget",
         LoopStop::Runs => "runs", LoopStop::Refusals => "refusals", };
+    report::write_state(Path::new(&lab))?;
     print_json(&serde_json::json!({ "generation": outcome.generation, "stopped": stopped, "runs": outcome.runs,
         "results": outcome.results, "closed": outcome.closed, "status": report::report(Path::new(&lab))?, }))?;
     Ok(match outcome.stopped {
@@ -131,6 +137,7 @@ pub fn revise_command(args: &[String]) -> HResult<ExitCode> {
     let commit = parsed.value("--commit").map(str::to_string);
     let revises = parsed.value("--revises").map(str::to_string);
     let evaluation = operations::revise(&spec_of(&lab), Path::new(&lab), commit.as_deref(), revises.as_deref())?;
+    report::write_state(Path::new(&lab))?;
     print_json(&evaluation_json(&evaluation))?;
     Ok(ExitCode::SUCCESS) }
 pub fn promote_command(args: &[String]) -> HResult<ExitCode> {
@@ -138,15 +145,19 @@ pub fn promote_command(args: &[String]) -> HResult<ExitCode> {
     let subject = match parsed.value("--subject") { Some(subject) => subject.to_string(),
         None => return Ok(usage_error("harness promote <lab> --subject <repo> [--approve]")), };
     let commit = operations::promote(&spec_of(&lab), Path::new(&lab), Path::new(&subject), parsed.given("--approve"))?;
+    report::write_state(Path::new(&lab))?;
     print_json(&serde_json::json!({ "subjectCommit": commit }))?;
     Ok(ExitCode::SUCCESS) }
 pub fn close_command(args: &[String]) -> HResult<ExitCode> { let (_parsed, lab) = lab!(args, "close", &[], &[]);
     let closed = operations::close_generation(Path::new(&lab))?;
+    report::write_state(Path::new(&lab))?;
     print_json(&serde_json::json!({ "generation": closed.generation, "reason": closed.reason, "archive": closed.archive,
     }))?;
     Ok(ExitCode::SUCCESS) }
 pub fn status_command(args: &[String]) -> HResult<ExitCode> { let (_parsed, lab) = lab!(args, "status", &[], &[]);
-    print_json(&report::report(Path::new(&lab))?)?;
+    let summary = report::report(Path::new(&lab))?;
+    print_json(&summary)?;
+    report::write_document(Path::new(&lab), &summary)?;
     Ok(ExitCode::SUCCESS) }
 pub fn measure_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "measure", &["--work"], &[]);

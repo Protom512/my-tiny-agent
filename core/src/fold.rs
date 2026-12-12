@@ -18,7 +18,7 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
                     base_commit: payload.base_commit.clone(),                     baseline_epochs: Vec::new(),
                     budget: payload.budget.clone(),                     scope: payload.scope.clone(),
                     close_reason: None,                     opened_at: event.at.clone(),
-                    refusals: 0,                     last_refusal: None,                 },             );
+                    closed_at: None,                     refusals: 0,                     last_refusal: None,                 },             );
             // harness-design.md 9.3: a new generation resets the frontier.
             state.frontier = None; }
         EventBody::GenerationClosed(payload) => { let generation = open_generation_mut(state, event)?;
@@ -26,6 +26,7 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
                     "cannot close a generation before a baseline measurement".into(), )); }
             generation.status = GenerationStatus::Closed;
             generation.close_reason = Some(payload.reason);
+            generation.closed_at = Some(event.at.clone());
             state.current_generation = None; }
         EventBody::BaselineMeasured(payload) => { let generation = open_generation_mut(state, event)?;
             if payload.reps == 0 { return Err(crate::Error::State("baseline reps must be positive".into())); }

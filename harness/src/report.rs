@@ -49,6 +49,10 @@ fn report_of_with(     state: &harness_core::state::State,     objective: Option
         .map(|reason| format!("{reason:?}"));
     let generation = generation.map(|generation| generation_report(state, &generation, now));
     Report { generation, stop_reason, state: state.clone() } }
+pub fn write_document(lab_root: &Path, summary: &Report) -> harness_core::Result<()> {
+    std::fs::write(lab_root.join("state.json"), serde_json::to_string_pretty(summary)?)?;
+    Ok(()) }
+pub fn write_state(lab_root: &Path) -> harness_core::Result<()> { write_document(lab_root, &report(lab_root)?) }
 fn generation_report(     state: &harness_core::state::State,     generation: &Generation,
     now: OffsetDateTime, ) -> GenerationReport {
     let candidates: Vec<Candidate> = state.candidates_of(&generation.id).into_iter().cloned().collect();
@@ -90,6 +94,7 @@ mod tests {
             budget: Budget { max_iterations, ..Budget::default() },
             scope: Scope::default(),
             close_reason: None,
+            closed_at: None,
             refusals: 0,
             last_refusal: None,
             opened_at: OffsetDateTime::now_utc()
