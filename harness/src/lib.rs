@@ -1,5 +1,6 @@
 pub mod cli;
 pub mod git;
+pub mod interrupt;
 pub mod job;
 pub mod lab;
 pub mod measure;

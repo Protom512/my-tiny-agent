@@ -22,7 +22,9 @@ pub struct Projection<'a> {
     pub task: Option<&'a [u8]>, /// The generation's candidates so far, in proposal order.
     pub earlier: &'a [&'a Candidate], /// The candidate this one revises, when it does.
     pub revises: Option<&'a Candidate>, /// The latest measured candidate's failed checks.
-    pub failed_checks: &'a [FailedCheck], }
+    pub failed_checks: &'a [FailedCheck],
+    pub started: &'a str,
+    pub limit: &'a str, }
 /// The prompt: the required lines first, then each section that has content, in this order:
 /// Task, Earlier candidates, Failed checks, Revision.
 pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
@@ -30,10 +32,13 @@ pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
          Work directory: {work}\n\
          Metric: {metric} ({direction} is better)\n\
          Baseline: {metric}={baseline}\n\
+         Worker started at {started}.\n\
+         Worker must stop by {limit}.\n\
          You may edit only: {scope}\n\
          Do not run git; the harness commits for you.\n",
         id = p.candidate,         work = p.work.display(),         metric = p.metric,
-        direction = word(p.direction),         baseline = number(p.baseline), scope = p.scope.join(", "), );
+        direction = word(p.direction),         baseline = number(p.baseline), scope = p.scope.join(", "),
+        started = p.started,         limit = p.limit, );
     let mut prompt = header.into_bytes();
     if let Some(task) = p.task.filter(|task| !task.is_empty()) { section(&mut prompt, b"## Task");
         prompt.extend_from_slice(task);
@@ -107,6 +112,10 @@ pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<Worker
     let deadline = started + Duration::from_secs(proposer.timeout_sec);
     let mut silent = None;
     let (exit_code, timed_out) = loop { if let Some(status) = child.try_wait()? { break (status.code(), false); }
+        if crate::interrupt::closed() { job.terminate();
+            child.wait()?;
+            job.wait_empty(EXIT_GRACE);
+            return Err(Error::Runner("the generation was closed; the worker stops".into())); }
         let now = Instant::now();
         if now >= deadline { job.terminate();
             child.wait()?;
@@ -245,6 +254,8 @@ mod tests {
             earlier: &earlier,
             revises: Some(&second),
             failed_checks: &[],
+            started: "2026-12-13T07:10:11Z",
+            limit: "2026-12-13T07:12:31Z",
         };
         let prompt = String::from_utf8(prompt(&projection)).unwrap();
         assert_eq!(
@@ -253,6 +264,8 @@ mod tests {
              Work directory: C:\\labs\\x\\work\n\
              Metric: ms (lower is better)\n\
              Baseline: ms=100.0\n\
+             Worker started at 2026-12-13T07:10:11Z.\n\
+             Worker must stop by 2026-12-13T07:12:31Z.\n\
              You may edit only: src, Cargo.toml\n\
              Do not run git; the harness commits for you.\n\
              \n\
@@ -283,6 +296,8 @@ mod tests {
             earlier: &[],
             revises: None,
             failed_checks: &[],
+            started: "2026-12-13T07:10:11Z",
+            limit: "2026-12-13T07:12:31Z",
         };
         assert_eq!(
             String::from_utf8(prompt(&projection)).unwrap(),
@@ -290,6 +305,8 @@ mod tests {
              Work directory: /labs/x/work\n\
              Metric: pass_rate (higher is better)\n\
              Baseline: pass_rate=0.5\n\
+             Worker started at 2026-12-13T07:10:11Z.\n\
+             Worker must stop by 2026-12-13T07:12:31Z.\n\
              You may edit only: src\n\
              Do not run git; the harness commits for you.\n"
         );
@@ -314,6 +331,8 @@ mod tests {
             earlier: &[],
             revises: None,
             failed_checks: &with_checks.failed_checks,
+            started: "2026-12-13T07:10:11Z",
+            limit: "2026-12-13T07:12:31Z",
         };
         assert_eq!(
             String::from_utf8(prompt(&projection)).unwrap(),
@@ -321,6 +340,8 @@ mod tests {
              Work directory: /labs/x/work\n\
              Metric: ms (lower is better)\n\
              Baseline: ms=100.0\n\
+             Worker started at 2026-12-13T07:10:11Z.\n\
+             Worker must stop by 2026-12-13T07:12:31Z.\n\
              You may edit only: \n\
              Do not run git; the harness commits for you.\n\
              \n\

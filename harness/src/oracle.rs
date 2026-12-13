@@ -43,6 +43,9 @@ pub fn execute(     argv: &[String],     cwd: &Path,     extra_env: &BTreeMap<St
     let deadline = started + Duration::from_secs(timeout_sec);
     let mut timed_out = false;
     let exit_code = loop { if let Some(status) = child.try_wait()? { break status.code(); }
+        if crate::interrupt::closed() { job.terminate();
+            child.wait()?;
+            return Err(harness_core::Error::Runner("the generation was closed; the oracle stops".into())); }
         if Instant::now() >= deadline { job.terminate();
             child.wait()?;
             timed_out = true;

@@ -99,6 +99,7 @@ pub fn baseline(spec_path: &Path, lab_root: &Path) -> Result<u32> { let (spec, _
     let generation = open_generation(&state)?.clone();
     let epoch = generation.baseline_epochs.iter().map(|e| e.epoch).max().map_or(0, |e| e + 1);
     measure_baseline(&spec, &lab, &mut state, epoch)?;
+    close_when_budget_spent(spec_path, lab_root)?;
     Ok(epoch) }
 fn measure_baseline(spec: &Spec, lab: &Lab, state: &mut State, epoch: u32) -> Result<()> { require_clean_work(lab)?;
     let blobs = lab.blobs();
@@ -171,7 +172,9 @@ pub struct Proposal {
 pub enum ProposeError { /// The spec's proposer block is missing or broken, or the worker failed, timed out, left
     /// nothing or edited out of scope: nothing is recorded, the work tree is clean at the parent.
     #[error("{0}")]
-    Refused(String), /// A failure the other commands meet as well: preconditions, git, io, the measurement.
+    Refused(String),
+    #[error("the generation was closed ({0:?})")]
+    Closed(CloseReason), /// A failure the other commands meet as well: preconditions, git, io, the measurement.
     #[error(transparent)]
     Other(#[from] Error), }
 impl From<std::io::Error> for ProposeError { fn from(error: std::io::Error) -> Self { Self::Other(error.into()) } }
@@ -182,6 +185,8 @@ impl From<std::io::Error> for ProposeError { fn from(error: std::io::Error) -> S
 pub fn propose(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::result::Result<Proposal, ProposeError> {
     let outcome = propose_once(spec_path, lab_root, task);
     if let Err(ProposeError::Refused(reason)) = &outcome { record_refusal(lab_root, reason); }
+    if crate::interrupt::closed() {
+        return match outcome { Err(_) => Err(ProposeError::Closed(CloseReason::Human)), ok => ok }; }
     outcome }
 fn record_refusal(lab_root: &Path, reason: &str) { let lab = Lab::new(lab_root);
     let Ok(mut state) = lab.state() else { return };
@@ -204,6 +209,15 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
     let (generation, _epoch, baseline) = prelude(&lab, &mut state, &generation, &spec, true)?;
+    if rules::stop_reason(&state, &generation.id, OffsetDateTime::now_utc(), Some(&spec.objective))
+        == Some(CloseReason::Budget)
+    {
+        if rules::keep_awaits_promotion(&state, &generation.id) {
+            return Err(ProposeError::Other(Error::Runner(format!(
+                "budget is spent ({}s of {}s); no worker starts",
+                generation.spent_seconds as u64, generation.budget.max_seconds )))); }
+        close(&lab, &mut state, &generation.id, CloseReason::Budget)?;
+        return Err(ProposeError::Closed(CloseReason::Budget)); }
     require_clean_work(&lab)?;
     // The parent: the candidate awaiting a revision, else the frontier, else the base.
     let link = proposal_link(&state, &generation)?;
@@ -219,11 +233,15 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
     let revises = link.revises.as_deref().and_then(|id| earlier.iter().copied().find(|other| other.id == id));
     let failed = earlier.iter().rev().find(|candidate| candidate.gate.is_some())
         .map(|candidate| candidate.failed_checks.as_slice()).unwrap_or(&[]);
+    let worker_started = OffsetDateTime::now_utc();
+    let worker_limit = worker_started + time::Duration::seconds(proposer.timeout_sec as i64);
+    let rfc3339 = |at: OffsetDateTime| {
+        at.format(&time::format_description::well_known::Rfc3339).unwrap_or_default() };
     let prompt = crate::worker::prompt(&crate::worker::Projection {
         candidate: &candidate,         work: &work,         metric: &spec.objective.metric,
         direction: spec.objective.direction,         baseline: baseline.median,
         scope: &generation.scope.current,         task: task.as_deref(),         earlier: &earlier, revises,
-        failed_checks: failed,     });
+        failed_checks: failed,         started: &rfc3339(worker_started),         limit: &rfc3339(worker_limit),     });
     let prompt_path = worker.join("prompt.md");
     std::fs::write(&prompt_path, &prompt)?;
     let worker_at = std::time::Instant::now();
@@ -272,8 +290,9 @@ pub struct LoopRun { /// The generation the loop watched, when the lab opened on
 pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: Option<usize>, wait_sec: u64) -> Result<LoopRun> {
     if !task.exists() { return Err(Error::Runner(format!("task file {} does not exist", task.display()))); }
     let lab = Lab::new(lab_root);
+    let watch = lab.state().ok().and_then(|state| state.current_generation.clone())
+        .map(|generation| crate::interrupt::Watch::spawn(lab.events(), generation));
     let mut runs = 0;
-    let mut refusals = 0;
     let mut results = Vec::new();
     let mut stopped = None;
     let mut closed = None;
@@ -281,36 +300,55 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
     while stopped.is_none() { let state = lab.state()?;
         let generation = loop_generation(&state);
         generation_id = generation.map(|generation| generation.id.clone());
+        let refusals = generation.map(|generation| refusal_streak(&lab, &generation.id)).unwrap_or(0);
         if state.current_generation.is_none() {
             closed = generation.and_then(|generation| generation.close_reason);
             stopped = Some(rules::LoopStop::Closed);
             break; }
-        if let Some(proposal) = resume(spec_path, lab_root)? { results.push(proposal_json(&proposal));
-            runs += 1;
-            refusals = 0;
-            continue; }
+        match resume(spec_path, lab_root) { Ok(Some(proposal)) => { results.push(proposal_json(&proposal));
+                runs += 1;
+                continue; }
+            Ok(None) => {}
+            Err(_) if crate::interrupt::closed() => { closed = Some(CloseReason::Human);
+                stopped = Some(rules::LoopStop::Closed);
+                break; }
+            Err(error) => return Err(error), }
         if let Some(reason) = rules::loop_stop(&state, runs, refusals, run_limit) {
             closed = generation.and_then(|generation| generation.close_reason);
             stopped = Some(reason);
             break; }
         narrate(format!("run {}: proposing a candidate", runs + 1));
         match propose(spec_path, lab_root, Some(task)) { Ok(proposal) => { results.push(proposal_json(&proposal));
-                runs += 1;
-                refusals = 0; }
+                runs += 1; }
             Err(ProposeError::Refused(message)) => { results.push(serde_json::json!({ "refusal": message }));
                 runs += 1;
-                refusals += 1;
                 close_when_budget_spent(spec_path, lab_root)?;
                 let state = lab.state()?;
+                let refusals = loop_generation(&state).map(|generation| refusal_streak(&lab, &generation.id)).unwrap_or(0);
                 if state.current_generation.is_none() {
                     closed = loop_generation(&state).and_then(|generation| generation.close_reason);
                     stopped = Some(rules::LoopStop::Budget);
                     break; }
                 if wait_sec > 0 && rules::loop_stop(&state, runs, refusals, run_limit).is_none() {
                     std::thread::sleep(std::time::Duration::from_secs(wait_sec)); } }
-            Err(ProposeError::Other(error)) => return Err(error),         } }
+            Err(ProposeError::Closed(reason)) => { closed = Some(reason);
+                stopped = Some(match reason { CloseReason::Budget => rules::LoopStop::Budget, _ => rules::LoopStop::Closed });
+                break; }
+            Err(ProposeError::Other(error)) => { if crate::interrupt::closed() { closed = Some(CloseReason::Human);
+                    stopped = Some(rules::LoopStop::Closed);
+                    break; }
+                return Err(error); } } }
+    drop(watch);
     Ok(LoopRun { generation: generation_id, stopped: stopped.expect("the loop always records a stop"),
         runs,         results,         closed,     }) }
+fn refusal_streak(lab: &Lab, generation: &str) -> usize { let mut streak = 0;
+    let record = harness_core::log::load(&lab.events()).unwrap_or_default();
+    for event in record.into_iter().rev() {
+        if event.generation.as_deref() != Some(generation) { break; }
+        match event.body { EventBody::CandidateProposed(_) => break,
+            EventBody::ProposalRefused(_) => streak += 1,
+            _ => {} } }
+    streak }
 fn close_when_budget_spent(spec_path: &Path, lab_root: &Path) -> Result<()> {
     let (spec, _) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
@@ -569,7 +607,12 @@ fn archive(lab: &Lab, generation: &str) -> Result<PathBuf> { let archive = lab.a
     if lab.work().exists() { let code = archive.join("code");
         if code.exists() { return Err(Error::Runner(format!(
                 "{} already holds the archived code; remove the work tree first", code.display() ))); }
-        std::fs::rename(lab.work(), &code)?; }
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop { match std::fs::rename(lab.work(), &code) { Ok(()) => break,
+                Err(error) if (error.kind() == std::io::ErrorKind::PermissionDenied
+                    || error.raw_os_error() == Some(32)) && std::time::Instant::now() < until => {
+                    std::thread::sleep(std::time::Duration::from_millis(200)); }
+                Err(error) => return Err(error.into()) } } }
     if lab.spec().exists() { std::fs::copy(lab.spec(), archive.join("spec.json"))?; }
     Ok(archive) }
 fn baseline_stats(generation: &Generation, spec: &Spec) -> Result<(u32, BaselineStats)> {
@@ -1074,9 +1117,12 @@ mod tests {
 
         let prompt = fs::read_to_string(&proposal.prompt).unwrap();
         assert!(prompt.starts_with(&format!(
-            "# Candidate {}\nWork directory: {}\nMetric: ms (lower is better)\nBaseline: ms=100.0\nYou may edit only: result.json\nDo not run git; the harness commits for you.\n\n## Task\nMake it fast.\n",
+            "# Candidate {}\nWork directory: {}\nMetric: ms (lower is better)\nBaseline: ms=100.0\nWorker started at ",
             proposal.candidate,
             lab.work().display()
+        )), "{prompt}");
+        assert!(prompt.contains(&format!(
+            "\nYou may edit only: result.json\nDo not run git; the harness commits for you.\n\n## Task\nMake it fast.\n"
         )), "{prompt}");
         // The worker got the same text on stdin, and the caller's environment plus the block.
         let received = fs::read_to_string(root.join("prompt-copy.txt")).unwrap();
@@ -1726,10 +1772,9 @@ mod tests {
         assert!(run.results.iter().all(|result| result.get("refusal").is_some()));
         assert!(Lab::new(&lab).state().unwrap().candidates.is_empty());
 
-        // Without a limit the fifth refusal in a row stops the loop.
         let run = loop_propose(&spec_path, &lab, &task, None, 0).unwrap();
-        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Refusals, 5));
-        assert_eq!(run.results.len(), 5);
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Refusals, 2));
+        assert_eq!(run.results.len(), 2);
         assert!(run.results.iter().all(|result| result.get("refusal").is_some()));
         let lab = Lab::new(&lab);
         assert!(lab.state().unwrap().candidates.is_empty());

@@ -120,6 +120,11 @@ pub fn propose_command(args: &[String]) -> HResult<ExitCode> {
             let _ = report::write_state(Path::new(&lab));
             return Ok(ExitCode::FAILURE);
         }
+        Err(operations::ProposeError::Closed(reason)) => {
+            eprintln!("harness: the generation was closed ({}); open a new one", crate::worker::word(reason));
+            let _ = report::write_state(Path::new(&lab));
+            return Ok(ExitCode::FAILURE);
+        }
         Err(operations::ProposeError::Other(error)) => return Err(error),
     };
     report::write_state(Path::new(&lab))?;
