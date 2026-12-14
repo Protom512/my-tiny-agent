@@ -141,16 +141,28 @@ pub fn run_command(args: &[String]) -> HResult<ExitCode> {
     let lab = match one_positional(&parsed, &lab, "run") { Ok(lab) => lab, Err(code) => return Ok(code) };
     let task = task_of(&parsed, &lab).map_err(Error::Runner)?;
     lab_of(&lab)?;
+    let _run_lock = run_lock(&lab)?;
     let outcome = operations::loop_propose(         &spec_of(&lab),         Path::new(&lab),         &task,
         runs.map(|count| count as usize),         wait.unwrap_or(0),     )?;
     let stopped = match outcome.stopped { LoopStop::Closed => "closed", LoopStop::Budget => "budget",
-        LoopStop::Runs => "runs", LoopStop::Refusals => "refusals", };
+        LoopStop::Runs => "runs", };
     report::write_state(Path::new(&lab))?;
     operations::flush_narration();
     print_json(&serde_json::json!({ "generation": outcome.generation, "stopped": stopped, "runs": outcome.runs,
         "results": outcome.results, "closed": outcome.closed, "status": report::report(Path::new(&lab))?, }))?;
     Ok(match outcome.stopped {
-        LoopStop::Budget | LoopStop::Refusals => ExitCode::from(2),         _ => ExitCode::SUCCESS,     }) }
+        LoopStop::Budget => ExitCode::from(2),         _ => ExitCode::SUCCESS,     }) }
+fn run_lock(lab: &str) -> HResult<std::fs::File> {
+    let file = std::fs::File::create(Path::new(lab).join("run.lock"))
+        .map_err(|error| Error::Runner(format!("cannot lock {lab}: {error}")))?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Error::Runner(format!(
+            "{lab} is already being run by another harness run")),
+        ),
+        Err(std::fs::TryLockError::Error(error)) => {
+            Err(Error::Runner(format!("cannot lock {lab}: {error}"))) }
+    } }
 pub fn revise_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "revise", &["--commit", "--revises"], &[]);
     let commit = parsed.value("--commit").map(str::to_string);

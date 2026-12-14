@@ -15,6 +15,7 @@ pub(crate) fn closed() -> bool {
 
 pub(crate) struct Watch {
     cancel: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Watch {
@@ -22,7 +23,7 @@ impl Watch {
         reset();
         let cancel = Arc::new(AtomicBool::new(false));
         let thread_cancel = Arc::clone(&cancel);
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             while !thread_cancel.load(Ordering::SeqCst) {
                 if closed_on_disk(&events, &generation) {
                     CLOSED.store(true, Ordering::SeqCst);
@@ -31,13 +32,16 @@ impl Watch {
                 std::thread::sleep(Duration::from_millis(150));
             }
         });
-        Watch { cancel }
+        Watch { cancel, thread: Some(thread) }
     }
 }
 
 impl Drop for Watch {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

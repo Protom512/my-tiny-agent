@@ -92,6 +92,68 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
                 model_state: spec.model_state(),             }),         )?,     )?;
     }
     Ok(Opened { generation, base: spec.generation.base_commit }) }
+fn open_next_generation(spec_path: &Path, lab: &Lab, state: &mut State) -> Result<String> {
+    let (spec, spec_hash) = Spec::load(spec_path)?;
+    let previous = state.generations.values().max_by_key(|generation| generation.opened_at.clone())
+        .ok_or_else(|| Error::Runner("there is no generation to succeed".into()))?.clone();
+    let frontier = state.frontier.clone()
+        .ok_or_else(|| Error::Runner("there is no keep candidate to promote".into()))?;
+    let keep = state.candidates.get(&frontier)
+        .ok_or_else(|| Error::State(format!("unknown frontier {frontier}")))?.clone();
+    if keep.generation != previous.id {
+        return Err(Error::State("frontier belongs to another generation".into())); }
+    let code = lab.archive(&previous.id).join("code");
+    if !code.exists() {
+        return Err(Error::Runner(format!("{} holds no code to continue from", code.display()))); }
+    if lab.work().exists() {
+        return Err(Error::Runner(format!(
+            "{} already holds a work tree; remove it first", lab.work().display()))); }
+    git::clone_at(&code, &lab.work(), &keep.commit)?;
+    let generation = format!("gen-{}", Uuid::new_v4().simple());
+    let mut zero: Option<(BaselineMeasurement, f64)> = None;
+    if let Some(target) = spec.objective.target {
+        let baseline_at = std::time::Instant::now();
+        let measured = match measure::baseline(&spec, &lab.work(), &lab.blobs())? {
+            BaselineOutcome::Measured(measured) => measured,
+            BaselineOutcome::Crash { reason, .. } => {
+                return Err(Error::Runner(format!("baseline crashed: {reason}")));
+            }
+            BaselineOutcome::Invalid { reason, .. } => {
+                return Err(Error::Runner(format!("baseline invalid: {reason}")));
+            }
+        };
+        let value = measured
+            .metrics
+            .iter()
+            .find(|metric| metric.name == spec.objective.metric)
+            .map(|metric| metric.value);
+        if value.is_some_and(|value| rules::reaches(value, target, spec.objective.direction)) {
+            std::fs::remove_dir_all(lab.work())?;
+            return Err(Error::Runner(format!(
+                "baseline {} already meets objective.target {}",
+                value.unwrap(),
+                target
+            )));
+        }
+        zero = Some((measured, baseline_at.elapsed().as_secs_f64()));
+    }
+    lab.append(         state,         Event::with_generation(             Some(generation.clone()),
+        EventBody::GenerationOpened(GenerationOpened {
+            id: generation.clone(),                 class: spec.generation.class, spec_hash,
+            oracle_hash: hash::hash_parts(&[("oracle", &serde_json::to_vec(&spec.oracle)?)]),
+            gate_hash: hash::hash_parts(&[("gate", &serde_json::to_vec(&spec.gate)?)]),
+            base_commit: keep.commit.clone(),
+            budget: spec.generation.budget.clone(),                 scope: spec.generation.scope.clone(),
+        }),         )?,     )?;
+    if let Some((measured, spent)) = zero {
+        charge(lab, state, spent)?;
+        lab.append(         state,         Event::with_generation(             Some(generation.clone()),
+            EventBody::BaselineMeasured(BaselineMeasured { epoch: 0,                 reps: spec.objective.reps,
+                metrics: measured.metrics,                 mad: measured.mad,
+                model_state: spec.model_state(),             }),         )?,     )?;
+    }
+    narrate(format!("generation {} opened from the keep {}", generation, keep.id));
+    Ok(generation) }
 /// Re-measure the baseline at a new epoch. Old verdicts keep their original epoch.
 pub fn baseline(spec_path: &Path, lab_root: &Path) -> Result<u32> { let (spec, _) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
@@ -212,10 +274,6 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
     if rules::stop_reason(&state, &generation.id, OffsetDateTime::now_utc(), Some(&spec.objective))
         == Some(CloseReason::Budget)
     {
-        if rules::keep_awaits_promotion(&state, &generation.id) {
-            return Err(ProposeError::Other(Error::Runner(format!(
-                "budget is spent ({}s of {}s); no worker starts",
-                generation.spent_seconds as u64, generation.budget.max_seconds )))); }
         close(&lab, &mut state, &generation.id, CloseReason::Budget)?;
         return Err(ProposeError::Closed(CloseReason::Budget)); }
     require_clean_work(&lab)?;
@@ -284,25 +342,27 @@ pub struct LoopRun { /// The generation the loop watched, when the lab opened on
     /// One entry per proposal, in order: the JSON object `propose` prints, or `{"refusal": …}`.
     pub results: Vec<serde_json::Value>, /// The generation's close reason, from the state after the last run.
     pub closed: Option<CloseReason>, }
-/// harness-design.md 8.3 "loop": call `propose` again and again until the generation closes,
-/// the run limit is made, or five proposals in a row are refused. The state on disk decides
-/// after every run — nothing is kept between runs. A failure ends the loop at once.
 pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: Option<usize>, wait_sec: u64) -> Result<LoopRun> {
     if !task.exists() { return Err(Error::Runner(format!("task file {} does not exist", task.display()))); }
     let lab = Lab::new(lab_root);
-    let watch = lab.state().ok().and_then(|state| state.current_generation.clone())
+    let mut watch = lab.state().ok().and_then(|state| state.current_generation.clone())
         .map(|generation| crate::interrupt::Watch::spawn(lab.events(), generation));
     let mut runs = 0;
     let mut results = Vec::new();
     let mut stopped = None;
     let mut closed = None;
     let mut generation_id = None;
-    while stopped.is_none() { let state = lab.state()?;
-        let generation = loop_generation(&state);
-        generation_id = generation.map(|generation| generation.id.clone());
-        let refusals = generation.map(|generation| refusal_streak(&lab, &generation.id)).unwrap_or(0);
+    while stopped.is_none() { let mut state = lab.state()?;
+        let watched = loop_generation(&state).map(|generation| (generation.id.clone(), generation.close_reason));
+        generation_id = watched.as_ref().map(|(id, _)| id.clone());
         if state.current_generation.is_none() {
-            closed = generation.and_then(|generation| generation.close_reason);
+            if succeeds_from_keep(&state) {
+                watch = None;
+                let next = open_next_generation(spec_path, &lab, &mut state)?;
+                generation_id = Some(next.clone());
+                watch = Some(crate::interrupt::Watch::spawn(lab.events(), next));
+                continue; }
+            closed = watched.as_ref().and_then(|(_, reason)| *reason);
             stopped = Some(rules::LoopStop::Closed);
             break; }
         match resume(spec_path, lab_root) { Ok(Some(proposal)) => { results.push(proposal_json(&proposal));
@@ -313,8 +373,21 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
                 stopped = Some(rules::LoopStop::Closed);
                 break; }
             Err(error) => return Err(error), }
-        if let Some(reason) = rules::loop_stop(&state, runs, refusals, run_limit) {
-            closed = generation.and_then(|generation| generation.close_reason);
+        if let Some(reason) = rules::loop_stop(&state, runs, run_limit) {
+            if reason == rules::LoopStop::Budget {
+                watch = None;
+                let generation = state.current_generation.clone().expect("the generation is open");
+                close(&lab, &mut state, &generation, CloseReason::Budget)?;
+                let mut state = lab.state()?;
+                if succeeds_from_keep(&state) {
+                    let next = open_next_generation(spec_path, &lab, &mut state)?;
+                    generation_id = Some(next.clone());
+                    watch = Some(crate::interrupt::Watch::spawn(lab.events(), next));
+                    continue; }
+                closed = Some(CloseReason::Budget);
+                stopped = Some(reason);
+                break; }
+            closed = watched.as_ref().and_then(|(_, reason)| *reason);
             stopped = Some(reason);
             break; }
         narrate(format!("run {}: proposing a candidate", runs + 1));
@@ -322,15 +395,22 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
                 runs += 1; }
             Err(ProposeError::Refused(message)) => { results.push(serde_json::json!({ "refusal": message }));
                 runs += 1;
+                watch = None;
                 close_when_budget_spent(spec_path, lab_root)?;
-                let state = lab.state()?;
-                let refusals = loop_generation(&state).map(|generation| refusal_streak(&lab, &generation.id)).unwrap_or(0);
+                let mut state = lab.state()?;
                 if state.current_generation.is_none() {
+                    if succeeds_from_keep(&state) {
+                        let next = open_next_generation(spec_path, &lab, &mut state)?;
+                        generation_id = Some(next.clone());
+                        watch = Some(crate::interrupt::Watch::spawn(lab.events(), next));
+                        continue; }
                     closed = loop_generation(&state).and_then(|generation| generation.close_reason);
                     stopped = Some(rules::LoopStop::Budget);
                     break; }
-                if wait_sec > 0 && rules::loop_stop(&state, runs, refusals, run_limit).is_none() {
-                    std::thread::sleep(std::time::Duration::from_secs(wait_sec)); } }
+                let refusals = loop_generation(&state).map(|generation| refusal_streak(&lab, &generation.id)).unwrap_or(0);
+                let wait = wait_after_refusal(refusals, wait_sec);
+                if wait > 0 && rules::loop_stop(&state, runs, run_limit).is_none() {
+                    std::thread::sleep(std::time::Duration::from_secs(wait)); } }
             Err(ProposeError::Closed(reason)) => { closed = Some(reason);
                 stopped = Some(match reason { CloseReason::Budget => rules::LoopStop::Budget, _ => rules::LoopStop::Closed });
                 break; }
@@ -341,6 +421,14 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
     drop(watch);
     Ok(LoopRun { generation: generation_id, stopped: stopped.expect("the loop always records a stop"),
         runs,         results,         closed,     }) }
+fn succeeds_from_keep(state: &State) -> bool {
+    state.current_generation.is_none() && loop_generation(state).is_some_and(|generation| {
+        generation.close_reason == Some(CloseReason::Budget)
+            && rules::keep_awaits_promotion(state, &generation.id) }) }
+fn wait_after_refusal(streak: usize, wait_sec: u64) -> u64 {
+    if streak < 5 { return wait_sec; }
+    let exponent = (streak - 5).min(30) as u32;
+    8u64.saturating_mul(1u64 << exponent).min(900) }
 fn refusal_streak(lab: &Lab, generation: &str) -> usize { let mut streak = 0;
     let record = harness_core::log::load(&lab.events()).unwrap_or_default();
     for event in record.into_iter().rev() {
@@ -356,7 +444,7 @@ fn close_when_budget_spent(spec_path: &Path, lab_root: &Path) -> Result<()> {
     let Some(generation) = state.current_generation.clone() else { return Ok(()); };
     let spent = rules::stop_reason(&state, &generation, OffsetDateTime::now_utc(), Some(&spec.objective))
         == Some(CloseReason::Budget);
-    if spent && !rules::keep_awaits_promotion(&state, &generation) {
+    if spent {
         close(&lab, &mut state, &generation, CloseReason::Budget)?; }
     Ok(()) }
 fn resume(spec_path: &Path, lab_root: &Path) -> Result<Option<Proposal>> {
@@ -530,23 +618,28 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
                 .into(),         )); }
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
-    let (generation, code, was_open) = match open_generation(&state) {
-        Ok(generation) => (generation.clone(), lab.work(), true),
-        Err(_) => { let generation = closed_generation_to_promote(&state)?;
-            (generation.clone(), lab.archive(&generation.id).join("code"), false) } };
+    let mut keeps: Vec<(String, u32, String)> = state.candidates.values()
+        .filter(|candidate| candidate.status == CandidateStatus::Keep)
+        .filter_map(|candidate| state.generations.get(&candidate.generation)
+            .map(|generation| (generation.opened_at.clone(), candidate.seq, candidate.id.clone())))
+        .collect();
+    keeps.sort();
+    let (.., id) = keeps.pop().ok_or_else(|| Error::Runner("there is no keep candidate to promote".into()))?;
+    let candidate = state.candidates.get(&id)
+        .ok_or_else(|| Error::State(format!("unknown candidate {id}")))?.clone();
+    let generation = state.generations.get(&candidate.generation)
+        .ok_or_else(|| Error::State(format!("unknown generation {}", candidate.generation)))?.clone();
+    let was_open = generation.status == GenerationStatus::Open;
+    let code = if was_open { lab.work() } else { lab.archive(&generation.id).join("code") };
     match generation.class { TransformClass::Tune => {}
         TransformClass::Optimize if approve_optimize => {}
         TransformClass::Optimize => { return Err(Error::Runner("optimize promotion needs human approval".into())); }
         TransformClass::Explore => { return Err(Error::Runner("explore candidates are memo-only".into())); } }
-    let frontier = state .frontier .clone()
-        .ok_or_else(|| Error::Runner("there is no keep candidate to promote".into()))?;
-    let candidate = state .candidates .get(&frontier)
-        .ok_or_else(|| Error::State(format!("unknown frontier {frontier}")))? .clone();
-    if candidate.generation != generation.id {
-        return Err(Error::State("frontier belongs to another generation".into())); }
-    if git::head(subject)? != generation.base_commit { return Err(Error::Runner(
-            "subject advanced since the generation opened; open a new generation".into(), )); }
     if !git::is_clean(subject)? { return Err(Error::Runner("subject has uncommitted changes".into())); }
+    let head = git::head(subject)?;
+    let ancestor = git::is_ancestor(&code, &head, &candidate.commit).unwrap_or(false);
+    if !ancestor { return Err(Error::Runner(format!(
+            "subject is at {head}; the keep {} must sit on it or ahead of it", candidate.commit ))); }
     if !code.exists() { return Err(Error::Runner(format!(
             "{} holds no code to re-measure; the generation cannot promote", code.display() ))); }
     // Re-measure the whole composition before touching the subject.
@@ -574,14 +667,9 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
     git::fetch_from(subject, &code, &candidate.commit)?;
     git::run(subject, &["merge", "--quiet", "--ff-only", "FETCH_HEAD"])?;
     let promoted = git::head(subject)?;
-    // harness-design.md 9.3: a successful promotion closes the generation.
-    if was_open { close(&lab, &mut state, &generation.id, CloseReason::Promoted)?; }
+    if was_open && state.frontier.as_deref() == Some(candidate.id.as_str()) {
+        close(&lab, &mut state, &generation.id, CloseReason::Promoted)?; }
     Ok(promoted) }
-fn closed_generation_to_promote(state: &State) -> Result<&Generation> {
-    state .generations .values()
-        .filter(|generation| generation.status == GenerationStatus::Closed)
-        .max_by_key(|generation| generation.opened_at.clone())
-        .ok_or_else(|| Error::Runner("there is no keep candidate to promote".into())) }
 /// A human ends the open generation (harness-design.md 3, 人間の判断).
 pub struct Closed { pub generation: String,     pub reason: CloseReason,     pub archive: PathBuf, }
 pub fn close_generation(lab_root: &Path) -> Result<Closed> { let lab = Lab::new(lab_root);
@@ -593,7 +681,7 @@ pub fn close_generation(lab_root: &Path) -> Result<Closed> { let lab = Lab::new(
 fn close_if_stopped(lab: &Lab, state: &mut State, objective: &ObjectiveSpec) -> Result<Option<CloseReason>> {
     let generation = open_generation(state)?.id.clone();
     match rules::stop_reason(state, &generation, OffsetDateTime::now_utc(), Some(objective)) {
-        Some(CloseReason::Budget) if rules::keep_awaits_promotion(state, &generation) => Ok(None), Some(reason) => {
+        Some(reason) => {
             close(lab, state, &generation, reason)?;
             Ok(Some(reason)) }
         None => Ok(None),     } }
@@ -727,6 +815,10 @@ mod tests {
         ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"repair\" del broken\r\n",
         "if \"%PROPOSER_MODE%\" == \"improve\" copy /Y improved.json result.json >nul\r\n",
+        "if \"%PROPOSER_MODE%\" == \"improve-twice\" (\r\n",
+        "  findstr /C:\"\\\"value\\\":50\" result.json >nul\r\n",
+        "  if errorlevel 1 ( copy /Y improved.json result.json >nul ) else ( copy /Y improved2.json result.json >nul )\r\n",
+        ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"regress\" copy /Y regress.json result.json >nul\r\n",
         // A run that records its candidate and takes the task file away with it: the loop's
         // next run must read the file again and fail, naming the path.
@@ -756,6 +848,7 @@ mod tests {
         fs::write(root.join("gate.cmd"), GATE_CMD).unwrap();
         fs::write(root.join("stub.cmd"), STUB_CMD).unwrap();
         fs::write(root.join("improved.json"), improved(50.0)).unwrap();
+        fs::write(root.join("improved2.json"), improved(25.0)).unwrap();
         fs::write(root.join("regress.json"), improved(120.0)).unwrap();
         fs::write(root.join(".gitattributes"), "*.cmd text eol=crlf\n").unwrap();
         git::run(
@@ -767,6 +860,7 @@ mod tests {
                 "gate.cmd",
                 "stub.cmd",
                 "improved.json",
+                "improved2.json",
                 "regress.json",
                 ".gitattributes",
             ],
@@ -1406,8 +1500,8 @@ mod tests {
     }
 
     /// The clock cannot eat a finished candidate: when the budget runs out during the run,
-    /// the candidate is still recorded and measured, and the keep awaits its promotion —
-    /// the budget alone cannot close the generation over a keeper (harness-design.md 6).
+    /// the candidate is still recorded and measured — and the spent budget closes the
+    /// generation, keeper or not (harness-design.md 6).
     #[test]
     fn propose_records_the_candidate_when_the_budget_runs_out_during_the_run() {
         let root = temp_dir();
@@ -1421,15 +1515,15 @@ mod tests {
 
         let proposal = propose(&spec_path, &lab, None).unwrap();
         assert_eq!(proposal.verdict, Verdict::Keep);
-        assert_eq!(proposal.closed, None);
+        assert_eq!(proposal.closed, Some(CloseReason::Budget));
         let lab = Lab::new(&lab);
         let state = lab.state().unwrap();
         assert!(state.candidates.contains_key(&proposal.candidate));
         assert_eq!(state.frontier.as_deref(), Some(proposal.candidate.as_str()));
-        assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
-        assert_eq!(state.generations[&opened.generation].close_reason, None);
-        // The work tree stays at the kept candidate's commit, awaiting the promotion.
-        assert_eq!(git::head(&lab.work()).unwrap(), proposal.commit);
+        assert!(state.current_generation.is_none());
+        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Budget));
+        assert!(lab.archive(&opened.generation).join("code").exists());
+        assert!(!lab.work().exists());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1671,16 +1765,16 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// One iteration in the budget: the loop stops for the spent budget while the keep awaits
-    /// its promotion; promoting closes the generation and archives the code (harness-design.md 7, 8.3).
+    /// One iteration in the budget: the generation closes as `budget` even with a keep,
+    /// and the loop opens the next generation from that keep before it stops (harness-design.md 8.3).
     #[test]
-    fn loop_closes_the_generation_when_the_budget_runs_out() {
+    fn the_loop_opens_the_next_generation_from_the_keep() {
         let root = temp_dir();
         let subject = root.join("subject");
         let lab = root.join("lab");
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
-        write_proposer_spec(&spec_path, &base, "improve", 30);
+        write_proposer_spec(&spec_path, &base, "improve-twice", 30);
         let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
         spec["generation"]["budget"]["maxIterations"] = 1.into();
         write_spec_json(&spec_path, spec);
@@ -1688,29 +1782,29 @@ mod tests {
         let task = root.join("task.md");
         fs::write(&task, "Make it fast.\n").unwrap();
 
-        let run = loop_propose(&spec_path, &lab, &task, None, 0).unwrap();
-        assert_eq!(run.generation.as_deref(), Some(opened.generation.as_str()));
-        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Budget, 1));
+        let run = loop_propose(&spec_path, &lab, &task, Some(2), 0).unwrap();
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 2));
         assert_eq!(run.closed, None);
-        assert_eq!(run.results.len(), 1);
+        assert_eq!(run.results.len(), 2);
         assert_eq!(run.results[0]["verdict"], "keep");
-        // The budget cannot discard a keep that awaits its promotion: the generation stays
-        // open at the kept candidate, whose commit sits on the work tree.
-        let kept = run.results[0]["candidate"].as_str().unwrap();
+        assert_eq!(run.results[1]["verdict"], "keep", "{:?}", run.results[1]);
+        let first = run.results[0]["candidate"].as_str().unwrap();
+        let second = run.results[1]["candidate"].as_str().unwrap();
         let lab = Lab::new(&lab);
         let state = lab.state().unwrap();
-        assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
-        assert_eq!(state.frontier.as_deref(), Some(kept));
-        assert_eq!(state.generations[&opened.generation].close_reason, None);
-        assert_eq!(git::head(&lab.work()).unwrap(), state.candidates[kept].commit);
-
-        // Promoting the keep closes the generation as `promoted`, and the code is archived:
-        // the work tree is gone.
-        promote(&spec_path, &lab.root(), &subject, false).unwrap();
-        let state = lab.state().unwrap();
-        assert!(state.current_generation.is_none());
-        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Promoted));
-        assert!(!lab.work().exists());
+        let next = run.generation.clone().unwrap();
+        assert_ne!(next.as_str(), opened.generation.as_str());
+        assert_eq!(state.current_generation.as_deref(), Some(next.as_str()));
+        assert_eq!(state.generations.len(), 3);
+        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Budget));
+        let closed_second = state.generations.values().find(|generation| {
+            generation.id != opened.generation && generation.id != next }).unwrap();
+        assert_eq!(closed_second.close_reason, Some(CloseReason::Budget));
+        assert_eq!(state.generations[&next].close_reason, None);
+        assert_eq!(state.generations[&next].base_commit, state.candidates[second].commit);
+        assert_eq!(state.frontier, None);
+        assert!(lab.archive(&opened.generation).join("code").exists());
+        assert_eq!(git::head(&lab.work()).unwrap(), state.candidates[second].commit);
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -1750,10 +1844,10 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    /// Five proposals in a row refused stop the loop with no candidate recorded; a run limit
-    /// below that stops it first.
+    /// Proposals refused in a row no longer end the loop: it goes on until its run limit
+    /// ends it, and nothing is recorded along the way.
     #[test]
-    fn loop_stops_for_repeated_refusals_and_for_the_run_limit() {
+    fn loop_keeps_proposing_past_the_refusals_and_stops_at_the_run_limit() {
         let root = temp_dir();
         let subject = root.join("subject");
         let lab = root.join("lab");
@@ -1765,20 +1859,18 @@ mod tests {
         write_proposer_spec(&spec_path, &base, "fail", 30);
         init(&spec_path, &lab, &subject).unwrap();
 
-        // Three runs against a limit of five: the loop stops at the limit, exit status `runs`.
         let run = loop_propose(&spec_path, &lab, &task, Some(3), 0).unwrap();
         assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 3));
         assert_eq!(run.results.len(), 3);
         assert!(run.results.iter().all(|result| result.get("refusal").is_some()));
         assert!(Lab::new(&lab).state().unwrap().candidates.is_empty());
 
-        let run = loop_propose(&spec_path, &lab, &task, None, 0).unwrap();
-        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Refusals, 2));
+        let run = loop_propose(&spec_path, &lab, &task, Some(2), 0).unwrap();
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 2));
         assert_eq!(run.results.len(), 2);
         assert!(run.results.iter().all(|result| result.get("refusal").is_some()));
         let lab = Lab::new(&lab);
         assert!(lab.state().unwrap().candidates.is_empty());
-        // Nothing was recorded, so the work tree is still clean at the base.
         assert!(git::is_clean(&lab.work()).unwrap());
         assert_eq!(git::head(&lab.work()).unwrap(), base);
 

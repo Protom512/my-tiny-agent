@@ -10,11 +10,9 @@ use time::format_description::well_known::Rfc3339;
 const NO_KEEP_LIMIT: usize = 5;
 /// "同じ方向の gate 失敗 2 回"
 const GATE_FAILURE_LIMIT: usize = 2;
-/// Refused proposals in a row that end an unattended loop.
-pub const REFUSAL_LIMIT: usize = 5;
 /// Why an unattended loop stops. `Closed` also covers a lab that never opened a generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoopStop { Closed,     Budget,     Runs,     Refusals, }
+pub enum LoopStop { Closed,     Budget,     Runs, }
 pub fn budget_used(state: &State, generation: &Generation, _now: OffsetDateTime) -> (usize, u64) {
     let iterations = state.candidates_of(&generation.id).len();
     (iterations, generation.spent_seconds.floor().max(0.0) as u64) }
@@ -55,18 +53,14 @@ pub fn target_reached(state: &State, generation: &Generation, objective: &Object
 /// `value` meets `target` in the objective's direction.
 pub fn reaches(value: f64, target: f64, direction: Direction) -> bool { match direction {
         Direction::Higher => value >= target,         Direction::Lower => value <= target,     } }
-/// The unattended loop's decision: go on, or stop for the first reason that applies — the
-/// generation closed (or never opened), the run limit was made, or five proposals in a row
-/// were refused. Pure over the state read from disk.
-pub fn loop_stop(     state: &State,     runs: usize,     consecutive_refusals: usize,
-    run_limit: Option<usize>, ) -> Option<LoopStop> { if state.current_generation.is_none() {
+pub fn loop_stop(     state: &State,     runs: usize,     run_limit: Option<usize>, ) -> Option<LoopStop> {
+    if state.current_generation.is_none() {
         return Some(LoopStop::Closed); }
     let generation = state.current_generation.as_deref().and_then(|id| state.generations.get(id))?;
     let (iterations, seconds) = budget_used(state, generation, OffsetDateTime::now_utc());
     if iterations as u32 >= generation.budget.max_iterations || seconds >= generation.budget.max_seconds {
         return Some(LoopStop::Budget); }
     if run_limit.is_some_and(|limit| runs >= limit) { return Some(LoopStop::Runs); }
-    if consecutive_refusals >= REFUSAL_LIMIT { return Some(LoopStop::Refusals); }
     None }
 /// A kept candidate that still awaits its promotion sits at the frontier.
 pub fn keep_awaits_promotion(state: &State, generation: &str) -> bool {
@@ -306,14 +300,13 @@ mod tests {
             .unwrap();
             state
         };
-        assert_eq!(loop_stop(&closed, 0, 0, None), Some(Closed));
-        assert_eq!(loop_stop(&State::default(), 0, 0, None), Some(Closed));
-        assert_eq!(loop_stop(&open, 0, 0, None), None);
-        assert_eq!(loop_stop(&open, 3, 3, Some(3)), Some(Runs));
-        assert_eq!(loop_stop(&open, 5, REFUSAL_LIMIT, Some(5)), Some(Runs));
-        assert_eq!(loop_stop(&open, 5, REFUSAL_LIMIT, None), Some(Refusals));
-        assert_eq!(loop_stop(&open, 4, 4, None), None);
-        assert_eq!(loop_stop(&open, 1, 0, None), None);
+        assert_eq!(loop_stop(&closed, 0, None), Some(Closed));
+        assert_eq!(loop_stop(&State::default(), 0, None), Some(Closed));
+        assert_eq!(loop_stop(&open, 0, None), None);
+        assert_eq!(loop_stop(&open, 3, Some(3)), Some(Runs));
+        assert_eq!(loop_stop(&open, 5, Some(5)), Some(Runs));
+        assert_eq!(loop_stop(&open, 4, None), None);
+        assert_eq!(loop_stop(&open, 1, None), None);
     }
 
     #[test]
