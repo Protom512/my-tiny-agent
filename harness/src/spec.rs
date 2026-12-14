@@ -94,6 +94,8 @@ impl Spec { /// Parse and validate a spec. The raw bytes are hashed as the gener
         if self.oracle.timeout_sec == 0 { return Err(Schema("oracle.timeoutSec must be positive".into())); }
         if self.gate.command.is_empty() { return Err(Schema("gate.command is empty".into())); }
         if self.gate.timeout_sec == 0 { return Err(Schema("gate.timeoutSec must be positive".into())); }
+        if self.proposer.as_ref().is_some_and(|proposer| proposer.hang_sec == Some(0)) {
+            return Err(Schema("proposer.hangSec must be positive".into())); }
         for path in &self.generation.scope.current { if !self.generation.scope.universe.contains(path) {
                 return Err(Schema(format!("scope.current {path} is outside scope.universe"))); } }
         Ok(()) }

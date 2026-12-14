@@ -12,6 +12,17 @@ fn run_env(repo: &Path, envs: &[(&str, &str)], args: &[&str]) -> Result<String> 
             output.status,             stderr.trim() ))); }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string()) }
 pub fn head(repo: &Path) -> Result<String> { run(repo, &["rev-parse", "HEAD"]) }
+pub fn require_repo_root(subject: &Path) -> Result<()> {
+    let toplevel = run(subject, &["rev-parse", "--show-toplevel"])?;
+    let same = match (std::fs::canonicalize(subject), std::fs::canonicalize(toplevel.trim())) {
+        (Ok(subject_root), Ok(git_root)) => {
+            subject_root.to_string_lossy().to_lowercase() == git_root.to_string_lossy().to_lowercase()
+        }
+        _ => false,
+    };
+    if !same { return Err(Error::Runner(format!(
+        "{} is not the root of a git repository", subject.display() ))); }
+    Ok(()) }
 pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> { let output = Command::new("git")
         .arg("-C") .arg(repo) .args(["merge-base", "--is-ancestor", ancestor, descendant]) .output()?;
     match output.status.code() {

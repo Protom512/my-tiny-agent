@@ -187,11 +187,14 @@ pub fn close_command(args: &[String]) -> HResult<ExitCode> { let (_parsed, lab) 
     }))?;
     Ok(ExitCode::SUCCESS) }
 pub fn status_command(args: &[String]) -> HResult<ExitCode> {
-    let (parsed, lab) = lab!(args, "status", &[], &[]);
+    let (parsed, lab) = lab!(args, "status", &["--subject"], &[]);
     let lab = match one_positional(&parsed, &lab, "status") { Ok(lab) => lab, Err(code) => return Ok(code) };
     lab_of(&lab)?;
     let summary = report::report(Path::new(&lab))?;
-    print_json(&summary)?;
+    let mut value = serde_json::to_value(&summary)?;
+    if let Some(subject) = parsed.value("--subject") {
+        value["landed"] = serde_json::json!(crate::operations::landed(Path::new(&lab), Path::new(subject))?); }
+    print_json(&value)?;
     report::write_document(Path::new(&lab), &summary)?;
     Ok(ExitCode::SUCCESS) }
 pub fn measure_command(args: &[String]) -> HResult<ExitCode> {

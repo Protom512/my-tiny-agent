@@ -498,7 +498,13 @@ fn refusal(run: &crate::worker::WorkerRun, timeout_sec: u64, work: &Path, base: 
     if run.timed_out { return Ok(Some(format!("worker timed out after {timeout_sec}s"))); }
     if let Some(seconds) = run.silent { return Ok(Some(format!("worker was silent for {seconds}s"))); }
     if run.exit_code != Some(0) { let code = run.exit_code.map_or("unknown".to_string(), |code| code.to_string());
-        return Ok(Some(format!("worker exited with code {code}"))); }
+        let last_words = String::from_utf8_lossy(&run.stderr)
+            .lines().rev().map(str::trim).find(|line| !line.is_empty())
+            .map(|line| line.chars().take(200).collect::<String>());
+        return Ok(Some(match last_words {
+            Some(line) => format!("worker exited with code {code}: {line}"),
+            None => format!("worker exited with code {code}"),
+        })); }
     // HEAD is where `propose` left it, and the repository's configuration — `.git/config`, the
     // exclude rule, the hooks — is what it was before the worker ran.
     if git::head(work)?.as_str() != base { return Ok(Some("worker moved HEAD".into())); }
@@ -647,6 +653,7 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
     else if !git::is_clean(&code)? {
         return Err(Error::Runner("the archived code has uncommitted changes".into())); }
     let promotion_at = std::time::Instant::now();
+    eprintln!("promote: measuring the keep {} again", candidate.id);
     let outcome = measure::measure(&spec, &code, &lab.blobs())?;
     if was_open { charge(&lab, &mut state, promotion_at.elapsed().as_secs_f64())?; }
     match outcome { Outcome::Measured(measured) => { if measured.result.gate.status != GateStatus::Pass {
@@ -664,12 +671,35 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
             return Err(Error::Runner(format!("promotion measurement crashed: {reason}"))); }
         Outcome::Invalid { reason, .. } => {
             return Err(Error::Runner(format!("promotion measurement invalid: {reason}"))); } }
+    eprintln!("promote: landing the keep {} on the subject", candidate.id);
     git::fetch_from(subject, &code, &candidate.commit)?;
     git::run(subject, &["merge", "--quiet", "--ff-only", "FETCH_HEAD"])?;
     let promoted = git::head(subject)?;
     if was_open && state.frontier.as_deref() == Some(candidate.id.as_str()) {
         close(&lab, &mut state, &generation.id, CloseReason::Promoted)?; }
     Ok(promoted) }
+/// Whether the lab's newest keep has reached the subject's HEAD: what `harness status --subject`
+/// reports as `landed`.
+pub fn landed(lab_root: &Path, subject: &Path) -> Result<Option<bool>> {
+    let lab = Lab::new(lab_root);
+    git::require_repo_root(subject)?;
+    let state = lab.state()?;
+    let mut keeps: Vec<(String, u32, String)> = state
+        .candidates
+        .values()
+        .filter(|candidate| candidate.status == CandidateStatus::Keep)
+        .filter_map(|candidate| {
+            state
+                .generations
+                .get(&candidate.generation)
+                .map(|generation| (generation.opened_at.clone(), candidate.seq, candidate.id.clone()))
+        })
+        .collect();
+    keeps.sort();
+    let Some((_, _, id)) = keeps.pop() else { return Ok(None) };
+    let commit = state.candidates[&id].commit.clone();
+    let head = git::head(subject)?;
+    Ok(Some(git::is_ancestor(subject, &commit, &head).unwrap_or(false))) }
 /// A human ends the open generation (harness-design.md 3, 人間の判断).
 pub struct Closed { pub generation: String,     pub reason: CloseReason,     pub archive: PathBuf, }
 pub fn close_generation(lab_root: &Path) -> Result<Closed> { let lab = Lab::new(lab_root);
