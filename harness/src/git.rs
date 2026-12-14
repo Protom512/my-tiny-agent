@@ -4,8 +4,9 @@
 use std::path::Path;
 use std::process::Command;
 use harness_core::{Error, Result};
-pub fn run(repo: &Path, args: &[&str]) -> Result<String> { let output = Command::new("git") .arg("-C")
-        .arg(repo) .args(args) .output() .map_err(|error| Error::Runner(format!("git {}: {error}", args.join(" "))))?;
+pub fn run(repo: &Path, args: &[&str]) -> Result<String> { run_env(repo, &[], args) }
+fn run_env(repo: &Path, envs: &[(&str, &str)], args: &[&str]) -> Result<String> { let output = Command::new("git") .arg("-C")
+        .arg(repo) .envs(envs.iter().copied()) .args(args) .output() .map_err(|error| Error::Runner(format!("git {}: {error}", args.join(" "))))?;
     if !output.status.success() { let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Runner(format!( "git {} failed ({}): {}", args.join(" "),
             output.status,             stderr.trim() ))); }
@@ -17,7 +18,7 @@ pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool
         Some(0) => Ok(true),         Some(1) => Ok(false),         _ => Err(Error::Runner(format!(
             "git merge-base failed: {}", String::from_utf8_lossy(&output.stderr).trim() ))),     } }
 /// A clean work tree is required before committing a candidate or measuring a baseline.
-pub fn is_clean(repo: &Path) -> Result<bool> { Ok(run(repo, &["status", "--porcelain"])?.is_empty()) }
+pub fn is_clean(repo: &Path) -> Result<bool> { Ok(changes(repo)?.is_empty()) }
 /// Clone `subject` next to the lab, then detach at `commit`. Fails if the destination exists.
 pub fn clone_at(subject: &Path, work: &Path, commit: &str) -> Result<()> { if work.exists() {
         return Err(Error::Runner(format!("work tree already exists: {}", work.display()))); }
@@ -40,6 +41,7 @@ pub fn commit_all_as(work: &Path, message: &str) -> Result<Option<String>> {
     commit_all_with(work, message, &HARNESS_IDENTITY) }
 fn commit_all_with(work: &Path, message: &str, identity: &[(&str, &str)]) -> Result<Option<String>> {
     if is_clean(work)? { return Ok(None); }
+    let _ = run(work, &["read-tree", "HEAD"]);
     run(work, &["add", "--all"])?;
     let output = Command::new("git") .arg("-C") .arg(work) .envs(identity.iter().copied())
         .args(["commit", "--quiet", "--no-verify", "-m", message]) .output()
@@ -52,13 +54,26 @@ fn commit_all_with(work: &Path, message: &str, identity: &[(&str, &str)]) -> Res
 /// paths. The union, sorted, without duplicates, relative to the repository root with `/`
 /// separators. `-z` gives the paths raw: the porcelain format quotes unusual ones.
 pub fn changes(repo: &Path) -> Result<Vec<String>> {
-    let mut listed: Vec<String> = run(repo, &["diff", "--name-only", "-z", "HEAD"])?
-        .split('\0') .filter(|path| !path.is_empty()) .map(str::to_string) .collect();
-    listed.extend( run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?
-            .split('\0') .filter(|path| !path.is_empty()) .map(str::to_string),     );
+    let mut listed = match tracked_changes(repo) { Ok(listed) => listed,
+        Err(_) => { let mut listed = split_raw(&run(repo, &["diff", "--name-only", "-z", "HEAD"])?);
+            listed.extend(split_raw(&run(repo, &["ls-files", "--others", "--exclude-standard", "-z"])?));
+            listed } };
     listed.sort();
     listed.dedup();
     Ok(listed) }
+fn tracked_changes(repo: &Path) -> Result<Vec<String>> {
+    let temp = std::env::temp_dir().join(format!("harness-index-{}", uuid::Uuid::new_v4().simple()));
+    let listed = (|| -> Result<Vec<String>> {
+        let path = temp.to_str().ok_or_else(|| Error::Runner("temporary index path is not unicode".into()))?;
+        let env = [("GIT_INDEX_FILE", path)];
+        run_env(repo, &env, &["read-tree", "HEAD"])?;
+        let mut listed = split_raw(&run_env(repo, &env, &["diff", "--name-only", "-z", "HEAD"])?);
+        listed.extend(split_raw(&run_env(repo, &env, &["ls-files", "--others", "--exclude-standard", "-z"])?));
+        Ok(listed) })();
+    let _ = std::fs::remove_file(&temp);
+    listed }
+fn split_raw(raw: &str) -> Vec<String> {
+    raw.split('\0') .filter(|path| !path.is_empty()) .map(str::to_string) .collect() }
 pub fn tracked(repo: &Path) -> Result<Vec<String>> { Ok(run(repo, &["ls-files", "-z"])?
     .split('\0') .filter(|path| !path.is_empty()) .map(str::to_string) .collect()) }
 /// Drop every uncommitted change in the disposable work tree and leave it at `commit`:
@@ -67,6 +82,8 @@ pub fn tracked(repo: &Path) -> Result<Vec<String>> { Ok(run(repo, &["ls-files", 
 /// nested repositories included; ignored files may stay. No objects are written — the run
 /// this undoes may have failed precisely because git cannot write.
 pub fn discard_changes(work: &Path, commit: &str) -> Result<()> { run(work, &["reset", "--hard", "--quiet", commit])?;
+    let _ = run(work, &["read-tree", commit]);
+    let _ = run(work, &["checkout-index", "--quiet", "--force", "--all"]);
     // The first pass still sees the rules the worker wrote: a `.gitignore` it left behind can
     // hide its own files from this one pass. One more pass, never more than two.
     run(work, &["clean", "--quiet", "--force", "-ffd"])?;
