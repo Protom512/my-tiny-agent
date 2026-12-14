@@ -1,8 +1,6 @@
-//! The single transition function: fold one event into state, rejecting illegal orderings.
 use std::collections::BTreeMap;
 use crate::event::{Event, EventBody};
 use crate::state::{BaselineEpoch, Candidate, CandidateStatus, Generation, GenerationStatus, Scope, State};
-/// Apply one event. The caller is responsible for appending it to the log only if this succeeds.
 pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &event.body {
         EventBody::GenerationOpened(payload) => { if state.current_generation.is_some() {
                 return Err(crate::Error::State("a generation is already open".into())); }
@@ -20,7 +18,6 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
                     close_reason: None,                     opened_at: event.at.clone(),
                     closed_at: None,                     refusals: 0,                     last_refusal: None,
                     spent_seconds: 0.0,                 },             );
-            // harness-design.md 9.3: a new generation resets the frontier.
             state.frontier = None; }
         EventBody::GenerationClosed(payload) => { let generation = open_generation_mut(state, event)?;
             generation.status = GenerationStatus::Closed;
@@ -76,7 +73,6 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
         EventBody::CandidateVerdict(payload) => { let generation = open_generation(state, event)?;
             let generation_id = event.generation.clone().expect("checked");
             let verdict = payload.verdict;
-            // harness-design.md 4: a gate failure is revised up to the cap, then it is final.
             let capped = state.revision_depth(&payload.id) >= generation.budget.revision_cap as usize;
             let candidate = candidate_mut(state, &payload.id, &generation_id)?;
             let unmeasured = matches!(                 verdict,                 crate::state::Verdict::Keep
@@ -304,7 +300,6 @@ mod tests {
         .unwrap();
     }
 
-    /// harness-design.md 4: a gate failure is `revise` until the cap, then it is final.
     #[test]
     fn gate_failure_is_revised_until_the_cap() {
         let (mut state, _) = open();
@@ -333,7 +328,6 @@ mod tests {
         assert_eq!(state.candidates[&previous].seq, 3);
     }
 
-    /// harness-design.md 9.3: a new generation starts with an empty frontier.
     #[test]
     fn new_generation_resets_the_frontier() {
         let (mut state, _) = open();
@@ -371,7 +365,6 @@ mod tests {
         assert_eq!(state.frontier, None);
         assert_eq!(state.generations["g2"].opened_at, opened_at);
 
-        // The kept candidate of the old generation is no parent in the new one.
         let result = apply(
             &mut state,
             &Event::with_generation(

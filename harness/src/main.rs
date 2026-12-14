@@ -1,4 +1,3 @@
-//! Harness CLI. Execution results are JSON on stdout; exit codes describe execution only.
 use std::process::ExitCode;
 use harness::cli;
 use harness::start;

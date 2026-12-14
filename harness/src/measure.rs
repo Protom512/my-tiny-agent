@@ -1,4 +1,3 @@
-//! Turn repeated oracle runs and one gate run into a measurement or a non-measured verdict.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use harness_core::blob::BlobStore;
@@ -23,7 +22,6 @@ struct Collected { metrics: Vec<Metric>,     mad: BTreeMap<String, f64>,     ran
     evidence: Evidence, }
 enum CollectOutcome { Done(Collected),     Crash { reason: String, evidence: Evidence },
     Invalid { reason: String, evidence: Evidence }, }
-/// Run the oracle `reps` times and derive each metric's median and MAD.
 pub fn baseline(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<BaselineOutcome> {
     Ok(match collect(spec, work, blobs)? {
         CollectOutcome::Done(collected) => BaselineOutcome::Measured(BaselineMeasurement {
@@ -31,13 +29,10 @@ pub fn baseline(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<BaselineO
             evidence: collected.evidence,         }),
         CollectOutcome::Crash { reason, evidence } => BaselineOutcome::Crash { reason, evidence },
         CollectOutcome::Invalid { reason, evidence } => BaselineOutcome::Invalid { reason, evidence },     }) }
-/// The gate entry's result file. The status must be stated; a missing `gate` is not a pass.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct GateFile { schema_version: u32,     gate: GateResult, }
-/// Where an entry writes its result. Inside `.git` so a leftover never makes the work tree dirty.
 fn result_file(work: &Path) -> PathBuf { work.join(".git").join("tiny-agent-result.json") }
-/// Run the oracle `reps` times and the gate once.
 pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
     let collected = match collect(spec, work, blobs)? { CollectOutcome::Done(collected) => collected,
         CollectOutcome::Crash { reason, evidence } => return Ok(Outcome::Crash { reason, evidence }),
@@ -56,8 +51,6 @@ pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
             schema_version: SCHEMA_VERSION,             metrics,             gate,
             timing: Timing { wall_ms: Some(evidence.duration_ms) },             artifacts: Vec::new(),
         },         evidence,     })) }
-/// The gate decides with exit 0 plus `gate.status` (harness-design.md 8.4). The oracle's own `gate`
-/// field is not consulted: the gate entry is the only judge of correctness.
 fn gate_result(file: Option<&[u8]>) -> std::result::Result<GateResult, String> {
     let bytes = file.ok_or("gate wrote no result file to LAB_RESULT_FILE")?;
     let parsed: GateFile = serde_json::from_slice(bytes)
@@ -108,7 +101,6 @@ fn collect(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<CollectOutcome
 fn execution_failure(run: &RawRun, label: &str, timeout_sec: u64) -> Option<String> { if run.timed_out {
         Some(format!("{label} timed out after {timeout_sec}s")) } else if run.exit_code != Some(0) {
         Some(format!("{label} exited with {:?}", run.exit_code)) } else { None } }
-/// Every repetition must report the same metric set, and the objective must keep its direction.
 fn check_metric_shape(     spec: &Spec,     metrics: &[Metric],     previous: &BTreeMap<String, Metric>,
 ) -> std::result::Result<(), String> { let mut seen = BTreeMap::new();
     for metric in metrics { if seen.insert(metric.name.clone(), ()).is_some() {
@@ -129,7 +121,6 @@ mod tests {
     use harness_core::result::GateStatus;
     use std::fs;
 
-    /// Improved metric: the oracle copies it to `LAB_RESULT_FILE`.
     const ORACLE_CMD: &str = "@echo off\r\ncopy /Y result.json \"%LAB_RESULT_FILE%\" >nul\r\n";
     const GATE_FAIL_CMD: &str = concat!(
         "@echo off\r\n",

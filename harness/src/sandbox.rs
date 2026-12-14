@@ -1,13 +1,3 @@
-//! Windows `enforced` network containment (harness-design.md 8.4).
-//!
-//! A dedicated local Windows user (`TinySandboxOffline`) whose outbound traffic is
-//! denied by persistent Windows Filtering Platform (WFP) filters conditioned on the user
-//! SID, combined with ACL scoping (lab read-only, work modifiable) and execution via
-//! `CreateProcessWithLogonW`. One-time setup requires elevation; runs do not.
-//!
-//! Known limits (also recorded in the design doc): the sandbox user can still *read*
-//! anything a normal user can read (`.env` included); traffic that bypasses the ALE
-//! layers is not filtered; the Secondary Logon service must be enabled at run time.
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -27,31 +17,19 @@ use windows_sys::Win32::UI::Shell::{
 use harness_core::{Error, Result};
 use crate::job::{Job, Limits};
 use crate::oracle::RawRun;
-/// Local account the oracle runs as when the spec demands enforced containment.
-// Windows local account names are limited to 20 characters (NetUserAdd rejects
-// longer names with NERR_BadUsername), so the user name stays short.
 pub const SANDBOX_USER: &str = "TinySandboxOffline";
 const CRED_SCHEMA_VERSION: u32 = 1;
 const SANDBOX_RULE_NAME: &str = "tiny-agent-sandbox-out-block";
-// NERR codes (lmerr.h) returned by the Net* APIs; not exported by windows-sys.
 const NERR_USER_NOT_FOUND: u32 = 2221;
-// User account flags (lmaccess.h).
 const UF_SCRIPT: u32 = 0x0001;
 const UF_PASSWD_CANT_CHANGE: u32 = 0x0040;
 const UF_NORMAL_ACCOUNT: u32 = 0x0200;
 const UF_DONT_EXPIRE_PASSWD: u32 = 0x1_0000;
 const USER_PRIV_USER: u32 = 1;
-/// DPAPI-protected setup result, stored under %LOCALAPPDATA%\tiny-agent-harness.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Credential { schema_version: u32,     user: String,
-    /// String form (S-1-5-…) of the user's SID; scopes the firewall rule.
     sid: String,     password_hex: String, }
-// ---------------------------------------------------------------------------
-// CLI entry points
-// ---------------------------------------------------------------------------
-/// `harness sandbox setup`: create/update the sandbox user and the WFP filters.
-/// Elevates itself (UAC) when not already running as administrator.
 pub fn setup_cli(rest: &[String]) -> Result<()> { if is_elevated() { let outcome = setup_elevated();
         write_result_log(rest, &outcome);
         outcome?;
@@ -71,7 +49,6 @@ fn ready() -> bool { match status_json() { Ok(state) => { state["credentialFile"
                 && state["firewallRule"]["present"].as_bool().unwrap_or(false) }
         Err(_) => false,     } }
 pub fn network_state() -> &'static str { if ready() { "enforced" } else { "unavailable" } }
-/// `harness sandbox teardown`: remove the firewall rule, the user, and the credential file.
 pub fn teardown_cli(rest: &[String]) -> Result<()> { if !is_elevated() {
         let (code, report) = elevate(&["sandbox", "teardown"])?;
         print_report(&report);
@@ -81,8 +58,7 @@ pub fn teardown_cli(rest: &[String]) -> Result<()> { if !is_elevated() {
     outcome?;
     println!("sandbox user {SANDBOX_USER} and its firewall rule are removed");
     Ok(()) }
-fn teardown_elevated() -> Result<()> { // Removing an absent rule is fine — teardown only guarantees the end state.
-    let (code, output) = run_powershell(&format!(
+fn teardown_elevated() -> Result<()> {    let (code, output) = run_powershell(&format!(
         "Remove-NetFirewallRule -Name '{SANDBOX_RULE_NAME}' -ErrorAction SilentlyContinue" ));
     if code != 0 { eprintln!("harness: warning: removing the firewall rule failed: {output}"); }
     let name = to_wide(SANDBOX_USER);
@@ -91,7 +67,6 @@ fn teardown_elevated() -> Result<()> { // Removing an absent rule is fine — te
     match cred_path() { Ok(path) => { let _ = std::fs::remove_file(path); }
         Err(error) => eprintln!("harness: warning: could not locate the credential file ({error})"), }
     Ok(()) }
-/// `harness sandbox status`: JSON snapshot of elevation, credential, and rule state.
 pub fn status_json() -> Result<serde_json::Value> { let credential = load_credential().ok();
     let mut value = serde_json::json!({ "user": SANDBOX_USER, "elevated": is_elevated(),
         "credentialFile": credential.is_some(), });
@@ -100,13 +75,8 @@ pub fn status_json() -> Result<serde_json::Value> { let credential = load_creden
                     "present": present, }); }
             Err(error) => { value["ruleError"] = serde_json::json!(error.to_string()); } } }
     Ok(value) }
-/// `harness sandbox exec`: run argv as the sandbox user for manual verification
-/// (grants the sandbox user Modify on the work dir, no rule check). Use
-/// `curl https://example.com` to see the block and `cmd /C echo ok` to see
-/// normal execution.
 pub fn exec(work: &Path, argv: &[String], timeout_sec: u64) -> Result<RawRun> { let credential = load_credential()?;
     let password = unprotect_from_hex(&credential.password_hex)?;
-    // The child writes its stdout/stderr redirect files into the work dir.
     icacls_grant(work, "(OI)(CI)M")?;
     let profile = profile_dir()?;
     let env = environment_map(&profile, &BTreeMap::new());
@@ -114,7 +84,6 @@ pub fn exec(work: &Path, argv: &[String], timeout_sec: u64) -> Result<RawRun> { 
     let spawned = spawn_as_user(&password, argv, work, &block, timeout_sec, Limits::default())?;
     Ok(RawRun { exit_code: spawned.exit_code,         timed_out: spawned.timed_out,         stdout: spawned.stdout,
         stderr: spawned.stderr,         duration_ms: spawned.duration_ms,     }) }
-/// Run the oracle command as the sandbox user with enforced containment.
 pub fn run(     argv: &[String],     cwd: &Path,     extra_env: &BTreeMap<String, String>,
     timeout_sec: u64,     limits: Limits, ) -> Result<RawRun> { let credential = load_credential()?;
     let password = unprotect_from_hex(&credential.password_hex)?;
@@ -127,7 +96,6 @@ pub fn run(     argv: &[String],     cwd: &Path,     extra_env: &BTreeMap<String
         Err(error) => {
             eprintln!("harness: warning: could not verify the firewall rule ({error}); continuing as {SANDBOX_USER}"); }
     }
-    // The work tree is <lab>/work, so its parent is the lab root the worker may read.
     let lab_root = cwd .parent()
         .ok_or_else(|| Error::Runner(format!("work tree {} has no parent lab", cwd.display())))?;
     grant_acls(lab_root, cwd)?;
@@ -137,12 +105,6 @@ pub fn run(     argv: &[String],     cwd: &Path,     extra_env: &BTreeMap<String
     let spawned = spawn_as_user(&password, argv, cwd, &block, timeout_sec, limits)?;
     Ok(RawRun { exit_code: spawned.exit_code,         timed_out: spawned.timed_out,         stdout: spawned.stdout,
         stderr: spawned.stderr,         duration_ms: spawned.duration_ms,     }) }
-// ---------------------------------------------------------------------------
-// Setup
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// Setup
-// ---------------------------------------------------------------------------
 fn setup_elevated() -> Result<()> { let password = random_password();
     let password_wide = to_wide(&password);
     ensure_user(&password_wide)?;
@@ -150,7 +112,6 @@ fn setup_elevated() -> Result<()> { let password = random_password();
     add_firewall_rule(&sid)?;
     save_credential(&Credential { schema_version: CRED_SCHEMA_VERSION,         user: SANDBOX_USER.into(),         sid,
         password_hex: protect_to_hex(&password)?,     }) }
-/// Run powershell.exe with -NoProfile and capture (exit code, combined output).
 fn run_powershell(script: &str) -> (i32, String) { use std::os::windows::process::CommandExt;
     let output = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script])
@@ -159,15 +120,6 @@ fn run_powershell(script: &str) -> (i32, String) { use std::os::windows::process
             text.push_str(&String::from_utf8_lossy(&output.stderr));
             (output.status.code().unwrap_or(-1), text.trim().to_string()) }
         Err(error) => (-1, format!("could not start powershell ({error})")), } }
-/// Create the persistent outbound-block rule scoped to the sandbox user's SID.
-///
-/// Windows Firewall rules carry a per-user SDDL condition (`-LocalUser`), which
-/// blocks every outbound flow from any process running under that user —
-/// children included — for as long as the rule exists. We go through the
-/// NetSecurity PowerShell module because the per-user condition is not exposed
-/// by the classic INetFwRule COM API, and raw WFP would need the user's
-/// TOKEN_ACCESS_INFORMATION blob marshalled by hand (the engine rejects plain
-/// SIDs at the ALE layers with FWP_E_TYPE_MISMATCH).
 fn add_firewall_rule(sid: &str) -> Result<()> { let script = format!(
         "New-NetFirewallRule -Name '{SANDBOX_RULE_NAME}' -DisplayName '{SANDBOX_RULE_NAME}' \
         -Direction Outbound -Action Block -Profile Any -Enabled True \
@@ -176,7 +128,6 @@ fn add_firewall_rule(sid: &str) -> Result<()> { let script = format!(
     let (code, output) = run_powershell(&script);
     if code != 0 { return Err(Error::Runner(format!("New-NetFirewallRule failed: {output}"))); }
     Ok(()) }
-/// Read-only check that the block rule still exists (works without elevation).
 fn rule_exists() -> Result<bool> { let script = format!(
         "if (Get-NetFirewallRule -Name '{SANDBOX_RULE_NAME}' -ErrorAction SilentlyContinue) \
         {{ 'present' }} else {{ 'missing'; exit 1 }}"
@@ -184,7 +135,6 @@ fn rule_exists() -> Result<bool> { let script = format!(
     let (code, output) = run_powershell(&script);
     match code { 0 => Ok(true),         1 => Ok(false),
         _ => Err(Error::Runner(format!("could not query the firewall rule: {output}"))), } }
-/// Create the sandbox user or refresh its password if it already exists.
 fn ensure_user(password_wide: &[u16]) -> Result<()> { let name = to_wide(SANDBOX_USER);
     let info = USER_INFO_1003 { usri1003_password: password_wide.as_ptr() as *mut u16 };
     let rc = unsafe { NetUserSetInfo(             std::ptr::null(),             name.as_ptr(),             1003,
@@ -200,14 +150,11 @@ fn ensure_user(password_wide: &[u16]) -> Result<()> { let name = to_wide(SANDBOX
     let rc = unsafe { NetUserAdd(std::ptr::null(), 1, &info as *const _ as *const u8, std::ptr::null_mut()) };
     if rc != 0 { return Err(Error::Runner(format!("NetUserAdd failed with NERR {rc}"))); }
     Ok(()) }
-/// The sandbox user's SID in string form (S-1-5-...). Fails when the user does
-/// not exist yet, which surfaces as a clear setup error.
 fn sid_string(name: &str) -> Result<String> { let name_wide = to_wide(name);
     let mut domain = [0u16; 256];
     let mut domain_size = domain.len() as u32;
     let mut use_type: SID_NAME_USE = 0;
     let mut sid_size = 0u32;
-    // Two-call pattern: the first call only reports the needed SID size.
     let _ = unsafe { LookupAccountNameW(             std::ptr::null(),             name_wide.as_ptr(),
             std::ptr::null_mut(),             &mut sid_size,             domain.as_mut_ptr(),
             &mut domain_size,             &mut use_type,         ) };
@@ -228,19 +175,12 @@ fn sid_string(name: &str) -> Result<String> { let name_wide = to_wide(name);
     let string = String::from_utf16_lossy(string);
     unsafe { LocalFree(string_ptr as _) };
     Ok(string) }
-// ---------------------------------------------------------------------------
-// Execution as the sandbox user
-// ---------------------------------------------------------------------------
 struct SpawnedRun {
     exit_code: Option<i32>,     timed_out: bool,     stdout: Vec<u8>,     stderr: Vec<u8>, duration_ms: u64, }
 fn spawn_as_user(     password: &str,     argv: &[String],     cwd: &Path,     env_block: &[u16],
     timeout_sec: u64,     limits: Limits, ) -> Result<SpawnedRun> { if argv.is_empty() {
         return Err(Error::Runner("empty command".into())); }
     let started = Instant::now();
-    // CreateProcessWithLogonW goes through the Secondary Logon service, which
-    // cannot use the caller's stdio handles (STARTF_USESTDHANDLES fails with
-    // ERROR_INVALID_HANDLE / ERROR_ACCESS_DENIED). Redirect through files from
-    // inside the child with `cmd /C` instead, then read those files back.
     let stdout_path = cwd.join(".harness-stdout");
     let stderr_path = cwd.join(".harness-stderr");
     let cmdline = cmd_redirect_command_line(argv, &stdout_path, &stderr_path);
@@ -252,7 +192,6 @@ fn spawn_as_user(     password: &str,     argv: &[String],     cwd: &Path,     e
     let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
     startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
     let mut process: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
-    // dwLogonFlags 0: interactive logon without a profile load.
     let created = unsafe { CreateProcessWithLogonW(             user.as_ptr(),             domain.as_ptr(),
             password_wide.as_ptr(),             0,             std::ptr::null(), cmdline_wide.as_mut_ptr(),
             CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
@@ -262,7 +201,6 @@ fn spawn_as_user(     password: &str,     argv: &[String],     cwd: &Path,     e
         let _ = std::fs::remove_file(&stdout_path);
         let _ = std::fs::remove_file(&stderr_path);
         return Err(error.into()); }
-    // Cap and kill the whole tree exactly like the direct path does.
     let job = Job::create(limits)?;
     if let Err(error) = job.adopt(process.hProcess) { unsafe { CloseHandle(process.hProcess);
             CloseHandle(process.hThread); }
@@ -274,7 +212,6 @@ fn spawn_as_user(     password: &str,     argv: &[String],     cwd: &Path,     e
     loop { let wait = unsafe { WaitForSingleObject(process.hProcess, 100) };
         if wait == WAIT_OBJECT_0 { break; }
         if Instant::now() >= deadline { job.terminate();
-            // Give the tree a moment to die before reporting.
             let _ = unsafe { WaitForSingleObject(process.hProcess, 5000) };
             timed_out = true;
             break; } }
@@ -289,10 +226,6 @@ fn spawn_as_user(     password: &str,     argv: &[String],     cwd: &Path,     e
     Ok(SpawnedRun { exit_code: if timed_out { None } else { Some(code as i32) },         timed_out,         stdout,
         stderr,         duration_ms: started.elapsed().as_millis() as u64,     }) }
 fn read_or_empty(path: &Path) -> Vec<u8> { std::fs::read(path).unwrap_or_default() }
-/// Build `cmd.exe /D /Q /C call <argv...> > stdout 2> stderr`.
-///
-/// cmd expands `%VAR%` even inside double quotes, so percent signs in argv are
-/// a known limitation; the oracle's argv is harness-defined, so this is fine.
 fn cmd_redirect_command_line(argv: &[String], stdout: &Path, stderr: &Path) -> String {
     let mut line = String::from("cmd.exe /D /Q /C call ");
     line.push_str(&quote_arg(&argv[0]));
@@ -347,11 +280,7 @@ fn icacls_grant(path: &Path, permission: &str) -> Result<()> {
     }
     Ok(())
 }
-// ---------------------------------------------------------------------------
-// Environment
-// ---------------------------------------------------------------------------
 fn profile_dir() -> Result<PathBuf> {
-    // GetProfilesDirectoryW survives redirected profile roots (e.g. D:\Users).
     let mut size = 0u32;
     let _ = unsafe { GetProfilesDirectoryW(std::ptr::null_mut(), &mut size) };
     if size == 0 {
@@ -365,8 +294,6 @@ fn profile_dir() -> Result<PathBuf> {
     let root = String::from_utf16_lossy(&buffer[..(size as usize - 1)]);
     Ok(PathBuf::from(root).join(SANDBOX_USER))
 }
-/// Toolchain variables plus sandbox-user profile paths, plus the offline proxy
-/// poisoning (belt) under the OS-level deny (braces).
 fn environment_map(profile: &Path, extra_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     for name in ["PATH", "PATHEXT", "SystemRoot", "SYSTEMROOT", "WINDIR", "COMSPEC"] {
@@ -404,9 +331,6 @@ fn environment_block(env: &BTreeMap<String, String>) -> Vec<u16> {
     block.push(0);
     block
 }
-// ---------------------------------------------------------------------------
-// Credential storage (DPAPI)
-// ---------------------------------------------------------------------------
 fn cred_path() -> Result<PathBuf> {
     let base =
         std::env::var_os("LOCALAPPDATA").ok_or_else(|| Error::Runner("LOCALAPPDATA is not set".into()))?;
@@ -437,8 +361,6 @@ fn save_credential(credential: &Credential) -> Result<()> {
     Ok(())
 }
 fn random_password() -> String {
-    // 24 characters = 96 bits from two UUIDs; mixed case so Windows password
-    // complexity policies (where enabled) accept it.
     let first = uuid::Uuid::new_v4().simple().to_string();
     let second = uuid::Uuid::new_v4().simple().to_string();
     let hex = first.chars().chain(second.chars());
@@ -457,7 +379,6 @@ fn random_password() -> String {
 }
 fn protect_to_hex(secret: &str) -> Result<String> {
     let secret_wide = to_wide(secret);
-    // cbData excludes the NUL terminator so the decrypted secret round-trips exactly.
     let mut input = CRYPT_INTEGER_BLOB {
         cbData: ((secret_wide.len() - 1) * 2) as u32,         pbData: secret_wide.as_ptr() as *mut u8,     };
     let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
@@ -493,9 +414,6 @@ fn unprotect_from_hex(hex: &str) -> Result<String> {
     }
     Ok(String::from_utf16_lossy(&wide))
 }
-// ---------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------
 fn to_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -515,12 +433,9 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>> {
                 .map_err(|_| Error::Schema(format!("bad hex at offset {}", index * 2)))
         }) .collect()
 }
-/// Launch an elevated copy of this binary (`runas`) and wait for it to exit.
 fn elevate(args: &[&str]) -> Result<(i32, String)> {
     let exe = std::env::current_exe()
         .map_err(|error| Error::Runner(format!("could not resolve the current executable ({error})")))?;
-    // The elevated child runs in its own console that closes on exit, so its
-    // stdout is lost. Have it write the outcome to a temp file instead.
     let result_log =
         std::env::temp_dir().join(format!("tiny-agent-sandbox-result-{}.txt", std::process::id()));
     let _ = std::fs::remove_file(&result_log);
@@ -534,8 +449,7 @@ fn elevate(args: &[&str]) -> Result<(i32, String)> {
     info.lpVerb = verb.as_ptr();
     info.lpFile = exe_wide.as_ptr();
     info.lpParameters = parameters_wide.as_ptr();
-    info.nShow = 1; // SW_SHOWNORMAL; the elevated child shows its own console.
-    let ok = unsafe { ShellExecuteExW(&mut info) };
+    info.nShow = 1;    let ok = unsafe { ShellExecuteExW(&mut info) };
     if ok == 0 {
         return Err(std::io::Error::last_os_error().into());
     }
@@ -550,7 +464,6 @@ fn elevate(args: &[&str]) -> Result<(i32, String)> {
     let _ = std::fs::remove_file(&result_log);
     Ok((code as i32, report))
 }
-/// Write the outcome of an elevated run to the log the non-elevated parent reads.
 fn write_result_log(rest: &[String], outcome: &Result<()>) {
     let Some(position) = rest.iter().position(|arg| arg == "--result-log") else {
         return;

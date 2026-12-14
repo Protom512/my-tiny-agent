@@ -1,5 +1,3 @@
-//! The worker job of `harness propose` (harness-design.md 10 I2): what the worker is told,
-//! the supervised run, and what comes out of it.
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,21 +10,11 @@ use harness_core::{Error, Result};
 use serde::Serialize;
 use crate::job::{Job, Limits};
 use crate::spec::ProposerSpec;
-/// What the worker is told. A projection (harness-design.md 2.8): the oracle, the gate and the
-/// acceptance tests are not part of it.
 pub struct Projection<'a> {
     pub candidate: &'a str,     pub work: &'a Path,     pub metric: &'a str,     pub direction: Direction,
-    /// The objective metric of the current baseline epoch.
-    pub baseline: f64, /// `scope.current`: where the worker may edit.
-    pub scope: &'a [String], /// The `--task` file, verbatim.
-    pub task: Option<&'a [u8]>, /// The generation's candidates so far, in proposal order.
-    pub earlier: &'a [&'a Candidate], /// The candidate this one revises, when it does.
-    pub revises: Option<&'a Candidate>, /// The latest measured candidate's failed checks.
-    pub failed_checks: &'a [FailedCheck],
+    pub baseline: f64,    pub scope: &'a [String],    pub task: Option<&'a [u8]>,    pub earlier: &'a [&'a Candidate],    pub revises: Option<&'a Candidate>,    pub failed_checks: &'a [FailedCheck],
     pub started: &'a str,
     pub limit: &'a str, }
-/// The prompt: the required lines first, then each section that has content, in this order:
-/// Task, Earlier candidates, Failed checks, Revision.
 pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
     let header = format!( "# Candidate {id}\n\
          Work directory: {work}\n\
@@ -60,37 +48,24 @@ pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
             prompt.extend_from_slice(failure.as_bytes());
             prompt.push(b'\n'); } }
     prompt }
-/// A blank line, then the heading: sections are separated from what precedes them.
 fn section(prompt: &mut Vec<u8>, heading: &[u8]) { prompt.push(b'\n');
     prompt.extend_from_slice(heading);
     prompt.push(b'\n'); }
-/// A number as the metrics write it (`100.0`, not `100`).
 fn number(value: f64) -> String { serde_json::Value::from(value).to_string() }
-/// An enum as the state file spells it (`lower`, `keep`, `revise`).
 pub(crate) fn word<T: Serialize>(value: T) -> String {
     serde_json::to_value(value).ok().and_then(|value| value.as_str().map(str::to_string)).unwrap_or_default() }
-/// The worker's run, as the harness saw it.
 #[derive(Debug)]
 pub struct WorkerRun {
     pub exit_code: Option<i32>,     pub timed_out: bool,     pub silent: Option<u64>,     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>, }
-/// How long processes the worker left behind may keep the job alive after it exited.
 const PIPE_GRACE: Duration = Duration::from_secs(5);
-/// How long terminating the job may take, and how long each reader or the writer may keep the
-/// run waiting for its last bytes.
 const EXIT_GRACE: Duration = Duration::from_secs(10);
-/// Run `proposer.command` in `work` with the caller's environment plus `proposer.env`, and the
-/// prompt on stdin. The process tree sits in a Job Object: `Limits::default()` memory, no limit
-/// on the process count (a real worker runs `cargo build`), killed on timeout and when the
-/// harness exits.
 pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<WorkerRun> { let (program, args) =
         proposer.command.split_first().ok_or_else(|| Error::Runner("proposer.command is empty".into()))?;
     let limits = Limits { active_processes: 0, ..Limits::default() };
     let job = Job::create(limits)?;
     let mut command = Command::new(program);
     command .args(args) .current_dir(work) .envs(&proposer.env)
-        // Plain text only: the commit subject is a stdout line, and color codes would mangle
-        // it. These overwrite whatever the caller's environment carries of the same names. .env("NO_COLOR", "1")
         .env("TERM", "dumb") .env("CLICOLOR", "0") .env("CLICOLOR_FORCE", "0")
         .stdin(Stdio::piped()) .stdout(Stdio::piped()) .stderr(Stdio::piped());
     let started = Instant::now();
@@ -99,9 +74,6 @@ pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<Worker
     let stdout = child.stdout.take().ok_or_else(|| Error::Runner("worker stdout pipe missing".into()))?;
     let stderr = child.stderr.take().ok_or_else(|| Error::Runner("worker stderr pipe missing".into()))?;
     let last_byte = Arc::new(Mutex::new(Instant::now()));
-    // The prompt goes in on a thread: a large one must not deadlock against the output pipes.
-    // Each thread hands its result to the run through a channel — a join with a bound, since
-    // an unbounded join waits for whatever process still holds the other end of the pipe.
     let writer = { let (sender, receiver) = mpsc::channel();
         let prompt = prompt.to_vec();
         thread::spawn(move || { let written = stdin.write_all(&prompt);
@@ -129,15 +101,10 @@ pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<Worker
             silent = proposer.hang_sec;
             break (None, false); }
         thread::sleep(Duration::from_millis(20)); };
-    // The worker's exit code is decided; processes it left behind change nothing
-    // (harness-design.md 8.6). Give the rest of the job a moment to end on its own, then take
-    // it down: a grandchild that inherited a pipe must not keep a reader or the writer
-    // waiting, and one that closed all three must not go on editing the tree.
     if !job.wait_empty(PIPE_GRACE) { job.terminate();
         job.wait_empty(EXIT_GRACE); }
     let stdout = collect(stdout_reader, "stdout reader")?.unwrap_or_else(|| Ok(Vec::new()))?;
     let stderr = collect(stderr_reader, "stderr reader")?.unwrap_or_else(|| Ok(Vec::new()))?;
-    // A worker that exits without reading its prompt leaves the writer on a closed pipe.
     let _ = collect(writer, "prompt writer");
     Ok(WorkerRun { exit_code, timed_out, silent, stdout, stderr }) }
 fn spawn_reader(     pipe: impl std::io::Read + Send + 'static,     last_byte: Arc<Mutex<Instant>>,
@@ -151,13 +118,9 @@ fn spawn_reader(     pipe: impl std::io::Read + Send + 'static,     last_byte: A
                 Err(error) => break Err(error),             } };
         let _ = sender.send(read); });
     receiver }
-/// The result a spawned thread hands over, at most `EXIT_GRACE` after the job went empty. A
-/// thread still silent then has nothing to hand over that matters: `None`.
 fn collect<T>(receiver: mpsc::Receiver<T>, what: &str) -> Result<Option<T>> { match receiver.recv_timeout(EXIT_GRACE) {
         Ok(value) => Ok(Some(value)),         Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Runner(format!("{what} panicked"))), } }
-/// The changed paths outside `universe`, sorted. Entries are literal file or directory paths:
-/// a path is inside when it equals an entry or lies under `<entry>/`.
 pub fn out_of_scope(changes: &[impl AsRef<str>], universe: &[String]) -> Vec<String> {
     let mut outside: Vec<String> = changes .iter() .map(|path| path.as_ref())
         .filter(|path| !universe.iter().any(|entry| inside(path, entry))) .map(str::to_string) .collect();
@@ -165,31 +128,23 @@ pub fn out_of_scope(changes: &[impl AsRef<str>], universe: &[String]) -> Vec<Str
     outside }
 fn inside(path: &str, entry: &str) -> bool { let entry = entry.trim_end_matches('/');
     path == entry || path.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/')) }
-/// The commit subject of the worker's candidate: the first stdout line that survives
-/// cleaning, at most 72 characters; `candidate <id>` when stdout says nothing usable.
 pub fn commit_subject(stdout: &[u8], candidate: &str) -> String {
-    String::from_utf8_lossy(stdout) .lines() .map(plain_line) .find(|line| !line.is_empty())
-        .map(|line| line.chars().take(72).collect()) .unwrap_or_else(|| format!("candidate {candidate}")) }
-/// A stdout line as plain text: ANSI escape sequences gone, every other control character
-/// (C0, DEL, C1) a space, runs of whitespace one space, trimmed.
+    String::from_utf8_lossy(stdout) .lines() .map(plain_line)
+        .find(|line| !line.is_empty() && line.chars().count() <= 72)
+        .unwrap_or_else(|| format!("candidate {candidate}")) }
 fn plain_line(line: &str) -> String {
     strip_ansi(line) .chars() .map(|c| if c.is_control() { ' ' } else { c }) .collect::<String>()
         .split_whitespace() .collect::<Vec<&str>>() .join(" ") }
-/// `ESC [ [0-9;?]* [ -/]* [@-~]` sequences and bare ESC bytes removed.
 fn strip_ansi(text: &str) -> String { let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
     while i < bytes.len() { if bytes[i] == 0x1b {
-            // A sequence is skipped whole, a stray ESC byte goes; both are ASCII, so a
-            // multi-byte character never begins inside a skipped span.
             i = csi_end(bytes, i).unwrap_or(i + 1);
             continue; }
         let ch = text[i..].chars().next().expect("index at a char boundary");
         out.push(ch);
         i += ch.len_utf8(); }
     out }
-/// The index just past the CSI sequence starting at `start` (whose byte there is ESC), when
-/// the bytes after it follow the pattern.
 fn csi_end(bytes: &[u8], start: usize) -> Option<usize> { let mut i = start + 1;
     if bytes.get(i).copied() != Some(b'[') { return None; }
     i += 1;
@@ -369,21 +324,22 @@ mod tests {
     }
 
     #[test]
-    fn commit_subject_is_the_first_non_empty_line_of_stdout() {
+    fn commit_subject_skips_a_line_too_long_for_a_subject() {
         assert_eq!(commit_subject(b"\n\n  Halve the lookup  \r\nmore\n", "cand-x"), "Halve the lookup");
         let long = format!("{}\ntrailer", "x".repeat(100));
-        assert_eq!(commit_subject(long.as_bytes(), "cand-x"), "x".repeat(72));
+        assert_eq!(commit_subject(long.as_bytes(), "cand-x"), "trailer");
+        let only_long = format!("{}\n{}", "x".repeat(100), "y".repeat(80));
+        assert_eq!(commit_subject(only_long.as_bytes(), "cand-x"), "candidate cand-x");
+        let cut = format!("{}\nnext", "x".repeat(72));
+        assert_eq!(commit_subject(cut.as_bytes(), "cand-x"), "x".repeat(72));
         assert_eq!(commit_subject(b"", "cand-x"), "candidate cand-x");
         assert_eq!(commit_subject(b" \r\n", "cand-x"), "candidate cand-x");
     }
 
     #[test]
     fn commit_subject_is_plain_text() {
-        // ANSI sequences and control characters go; the 72-character cut comes after cleaning.
         assert_eq!(commit_subject(b"\x1b[31m  halve \x1b[0m ms\x07\n", "cand-x"), "halve ms");
-        // A line that is empty after cleaning does not count.
         assert_eq!(commit_subject(b"\x1b[7m\x1b[0m\nhalve ms\n", "cand-x"), "halve ms");
-        // A bare ESC byte goes, DEL counts as a control character.
         assert_eq!(commit_subject(b"\x1b halve\x7f ms\n", "cand-x"), "halve ms");
     }
 
@@ -416,7 +372,6 @@ mod tests {
         assert_eq!(run.exit_code, Some(0));
         assert!(!run.timed_out);
         assert_eq!(run.stdout, b"halve ms\r\n");
-        // `echo text 1>&2` keeps the space before the redirection.
         assert_eq!(run.stderr, b"to stderr \r\n");
         assert_eq!(
             String::from_utf8_lossy(&fs::read(&copy).unwrap()).replace("\r\n", "\n"),

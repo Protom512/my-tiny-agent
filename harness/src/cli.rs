@@ -1,6 +1,3 @@
-//! The commands of the harness. Four of them carry a person (`setup`, `start`, `run`,
-//! `status`); the rest stay hidden, and every one of them takes the lab as its first
-//! positional argument and reads the spec from the lab.
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use crate::measure::{self, Outcome};
@@ -131,8 +128,6 @@ pub fn propose_command(args: &[String]) -> HResult<ExitCode> {
     operations::flush_narration();
     print_json(&operations::proposal_json(&proposal))?;
     Ok(ExitCode::SUCCESS) }
-/// harness-design.md 8.3 "loop": propose until there is a reason to stop. Exactly one JSON
-/// object on stdout at the end; the exit status says how it stopped.
 pub fn run_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "run", &["--runs", "--wait", "--task"], &[]);
     let (runs, wait) = match (count(&parsed, "--runs", 1), count(&parsed, "--wait", 0)) {
@@ -257,8 +252,6 @@ mod tests {
         list.iter().map(|arg| arg.to_string()).collect()
     }
 
-    /// `--runs` or `--wait` given without a value is a usage error naming the option
-    /// (exit 2), not a missing option.
     #[test]
     fn loop_usage_error_for_an_option_without_a_value() {
         for (option, minimum) in [("--runs", 1u64), ("--wait", 0)] {
@@ -269,22 +262,17 @@ mod tests {
             assert!(message.contains(option), "{message}");
         }
 
-        // At the command the loop stops at once with exit 2, nothing on stdout.
         for option in ["--runs", "--wait"] {
             let code = run_command(&args(&["lab", "--task", "t.md", option])).unwrap();
             assert_eq!(code, ExitCode::from(2));
         }
     }
 
-    /// The options are checked before `--task`: an invalid value is a usage error even when
-    /// `--task` is missing too, and a missing `--task` alone is still a failure naming it.
     #[test]
     fn loop_checks_its_options_before_the_task() {
-        // `--runs 0` without `--task`: the wrong value is the usage error.
         let code = run_command(&args(&["lab", "--runs", "0"])).unwrap();
         assert_eq!(code, ExitCode::from(2));
 
-        // Without `--task` but with the options accepted: a failure naming `--task`.
         let parsed =
             parse_args(&args(&["a-lab-that-does-not-exist"]), &["--runs", "--wait", "--task"], &[]).unwrap();
         let message = task_of(&parsed, "a-lab-that-does-not-exist").unwrap_err();

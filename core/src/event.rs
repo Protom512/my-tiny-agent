@@ -29,7 +29,6 @@ pub struct GenerationClosed { pub reason: CloseReason, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BaselineMeasured { pub epoch: u32,     pub reps: u32,     pub metrics: Vec<Metric>,
-    /// Median absolute deviation per metric, from the same repetitions as `metrics`.
     pub mad: BTreeMap<String, f64>,     pub model_state: ModelState, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -1,4 +1,3 @@
-//! Execute oracle and gate commands in the disposable work tree.
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::Path;
@@ -8,17 +7,13 @@ use std::time::{Duration, Instant};
 use harness_core::Result;
 use crate::job::{Job, Limits};
 use crate::spec::Network;
-/// Environment that survives the allowlist. Discovery and toolchain variables only.
 const BASE_ENV: &[&str] = &[
     "PATH", "PATHEXT", "SystemRoot", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "USERPROFILE", "HOMEDRIVE",
     "HOMEPATH", "APPDATA", "LOCALAPPDATA",
-    // Where Windows keeps programs and their data. rustc finds the MSVC linker through these;
-    // without them it took Git's coreutils `link.exe` from PATH and every link failed.
     "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", ];
 pub struct RawRun {
     pub exit_code: Option<i32>,     pub timed_out: bool,     pub stdout: Vec<u8>,     pub stderr: Vec<u8>,
     pub duration_ms: u64, }
-/// Spawn `argv` without a shell, with an allowlisted environment, and enforce a wall-clock limit.
 pub fn execute(     argv: &[String],     cwd: &Path,     extra_env: &BTreeMap<String, String>,
     network: Network,     timeout_sec: u64,     limits: Limits, ) -> Result<RawRun> { if network == Network::Enforced {
         return crate::sandbox::run(argv, cwd, extra_env, timeout_sec, limits); }
@@ -54,14 +49,8 @@ pub fn execute(     argv: &[String],     cwd: &Path,     extra_env: &BTreeMap<St
     let stdout = stdout_reader.join().map_err(|_| harness_core::Error::Runner("stdout reader panicked".into()))??;
     let stderr = stderr_reader.join().map_err(|_| harness_core::Error::Runner("stderr reader panicked".into()))??;
     Ok(RawRun { exit_code, timed_out, stdout, stderr, duration_ms: started.elapsed().as_millis() as u64 }) }
-/// One oracle or gate run plus the result file it wrote.
-pub struct EntryRun { pub run: RawRun, /// Bytes the entry wrote to `LAB_RESULT_FILE`. None when it wrote nothing.
-    pub result: Option<Vec<u8>>, }
-/// Environment variable naming the file an entry writes its result JSON to (harness-design.md 8.4).
+pub struct EntryRun { pub run: RawRun,    pub result: Option<Vec<u8>>, }
 pub const RESULT_FILE_ENV: &str = "LAB_RESULT_FILE";
-/// Run one entry under the result-file contract: the result is the JSON written to `LAB_RESULT_FILE`.
-/// stdout and stderr are evidence only. A leftover file is removed before and after the run, so a
-/// missing file always means this run wrote nothing.
 pub fn run_entry(     argv: &[String],     env: &BTreeMap<String, String>,     network: Network,
     timeout_sec: u64,     cwd: &Path,     result_file: &Path, ) -> Result<EntryRun> { remove_if_present(result_file)?;
     let mut env = env.clone();

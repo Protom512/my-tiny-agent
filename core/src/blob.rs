@@ -1,4 +1,3 @@
-//! Content-addressed blob store. Records keep hashes; raw oracle output lives here.
 use std::fs;
 use std::path::{Path, PathBuf};
 use crate::hash;
@@ -6,7 +5,6 @@ use crate::Result;
 pub struct BlobStore { root: PathBuf, }
 impl BlobStore { pub fn new(root: impl Into<PathBuf>) -> Self { Self { root: root.into() } }
     pub fn root(&self) -> &Path { &self.root }
-    /// Store bytes under their hash and return it. Existing content is left untouched.
     pub fn put(&self, bytes: &[u8]) -> Result<String> { let digest = hash::hash_bytes(bytes);
         let path = self.path(&digest);
         if path.exists() { return Ok(digest); }

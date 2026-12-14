@@ -1,5 +1,3 @@
-//! The status summary (harness-design.md 8.3 "status"): budget left, frontier, and the candidates
-//! of the current generation in proposal order. Read-only over the state.
 use std::path::Path;
 use harness_core::state::{Candidate, FailedCheck, Generation, GenerationStatus, TransformClass};
 use serde::Serialize;
@@ -7,20 +5,14 @@ use time::OffsetDateTime;
 use crate::{lab::Lab, rules, spec::ObjectiveSpec, spec::Spec};
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Report { /// The open generation, or the latest closed one once the lab stopped.
-    pub generation: Option<GenerationReport>,
-    /// Why the generation must close, when a stop rule fired (harness-design.md 7).
-    pub stop_reason: Option<String>, /// The raw state, for anything the summary leaves out.
-    pub state: harness_core::state::State, }
+pub struct Report {    pub generation: Option<GenerationReport>,
+    pub stop_reason: Option<String>,    pub state: harness_core::state::State, }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationReport { pub id: String,     pub status: GenerationStatus,     pub class: TransformClass,
     pub base_commit: String,     pub close_reason: Option<String>,     pub refusals: u32,
-    pub last_refusal: Option<String>, /// The candidate a new proposal should build on, with its commit.
-    pub frontier: Option<CandidateReport>,     pub budget: BudgetReport, pub candidates: Vec<CandidateReport>,
-    /// Candidates in `revise`: a gate failure with revisions left (harness-design.md 4).
+    pub last_refusal: Option<String>,    pub frontier: Option<CandidateReport>,     pub budget: BudgetReport, pub candidates: Vec<CandidateReport>,
     pub awaiting_revision: Vec<CandidateReport>,
-    /// The improvement a keep needs over the baseline median, once a baseline exists.
     pub keep_needs: Option<KeepNeeds>, }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -28,7 +20,6 @@ pub struct KeepNeeds { pub improvement: f64,     pub baseline: f64,     pub min_
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BudgetReport { pub iterations: BudgetLine,     pub seconds: BudgetLine,     pub revision_cap: u32,
-    /// Zero until a proposer reports token use (harness-design.md 10, I2).
     pub tokens: BudgetLine, }
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,8 +31,6 @@ pub struct CandidateReport { pub seq: u32,     pub id: String,     pub status: S
     pub gate: Option<harness_core::result::GateResult>,     pub failed_checks: Vec<FailedCheck>, }
 pub fn report(lab_root: &Path) -> harness_core::Result<Report> { let lab = Lab::new(lab_root);
     let state = lab.state()?;
-    // The lab's own copy of the spec carries the target rule; without it the budget and stall
-    // rules alone decide.
     let objective = Spec::load(&lab.spec()).ok().map(|(spec, _)| spec.objective);
     Ok(report_of_with(&state, objective.as_ref(), OffsetDateTime::now_utc())) }
 pub fn report_of(state: &harness_core::state::State, now: OffsetDateTime) -> Report { report_of_with(state, None, now) }
@@ -64,8 +53,6 @@ fn generation_report(     state: &harness_core::state::State,     generation: &G
     let candidates: Vec<Candidate> = state.candidates_of(&generation.id).into_iter().cloned().collect();
     let frontier = state .frontier .as_ref()
         .and_then(|id| candidates.iter().find(|candidate| &candidate.id == id)) .map(CandidateReport::from);
-    // What still awaits a revision: the candidates `propose` and `revise` would continue from.
-    // A candidate a later candidate revises is no longer waiting.
     let awaiting_revision = crate::operations::awaiting_revision(state, &generation.id) .into_iter()
         .map(CandidateReport::from) .collect();
     let budget = &generation.budget;
@@ -166,11 +153,8 @@ mod tests {
         assert_eq!(generation.frontier.unwrap().commit, "commit-1");
         assert_eq!(generation.candidates.len(), 4);
         let awaiting: Vec<String> = generation.awaiting_revision.iter().map(|c| c.id.clone()).collect();
-        // c2 was revised by c3 and no longer waits; c4 waits unrevised. The candidates list
-        // still shows both, the status of each unchanged.
         assert_eq!(awaiting, ["c4"]);
 
-        // An exhausted budget is reported, and a closed lab shows its last generation.
         state.generations.get_mut("g1").unwrap().budget.max_iterations = 4;
         assert_eq!(report_of(&state, OffsetDateTime::now_utc()).stop_reason, Some("Budget".into()));
         state.generations.get_mut("g1").unwrap().status = GenerationStatus::Closed;
@@ -180,7 +164,6 @@ mod tests {
         assert_eq!(report.stop_reason, None);
         assert_eq!(report.generation.unwrap().close_reason, Some("stalled".into()));
 
-        // No generation at all is an empty summary, not an error.
         assert!(report_of(&State::default(), OffsetDateTime::now_utc()).generation.is_none());
     }
 }
