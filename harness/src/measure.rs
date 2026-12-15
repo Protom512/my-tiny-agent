@@ -13,20 +13,20 @@ pub struct Evidence { pub oracle_stdout: Vec<String>,     pub oracle_stderr: Vec
 pub struct Measurement { pub result: OracleResult,     pub evidence: Evidence, }
 pub struct BaselineMeasurement {
     pub metrics: Vec<Metric>,     pub mad: BTreeMap<String, f64>,     pub range: BTreeMap<String, f64>,
-    pub evidence: Evidence, }
+    pub evidence: Evidence,     pub oracle_result: Option<Vec<u8>>, }
 pub enum Outcome { Measured(Measurement),     Crash { reason: String, evidence: Evidence },
     Invalid { reason: String, evidence: Evidence }, }
 pub enum BaselineOutcome { Measured(BaselineMeasurement),     Crash { reason: String, evidence: Evidence },
     Invalid { reason: String, evidence: Evidence }, }
 struct Collected { metrics: Vec<Metric>,     mad: BTreeMap<String, f64>,     range: BTreeMap<String, f64>,
-    evidence: Evidence, }
+    evidence: Evidence,     oracle_result: Option<Vec<u8>>, }
 enum CollectOutcome { Done(Collected),     Crash { reason: String, evidence: Evidence },
     Invalid { reason: String, evidence: Evidence }, }
 pub fn baseline(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<BaselineOutcome> {
     Ok(match collect(spec, work, blobs)? {
         CollectOutcome::Done(collected) => BaselineOutcome::Measured(BaselineMeasurement {
             metrics: collected.metrics,             mad: collected.mad,             range: collected.range,
-            evidence: collected.evidence,         }),
+            evidence: collected.evidence,             oracle_result: collected.oracle_result,         }),
         CollectOutcome::Crash { reason, evidence } => BaselineOutcome::Crash { reason, evidence },
         CollectOutcome::Invalid { reason, evidence } => BaselineOutcome::Invalid { reason, evidence },     }) }
 #[derive(Deserialize)]
@@ -37,9 +37,10 @@ pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
     let collected = match collect(spec, work, blobs)? { CollectOutcome::Done(collected) => collected,
         CollectOutcome::Crash { reason, evidence } => return Ok(Outcome::Crash { reason, evidence }),
         CollectOutcome::Invalid { reason, evidence } => { return Ok(Outcome::Invalid { reason, evidence }); } };
-    let Collected { metrics, mad: _, range: _, mut evidence } = collected;
+    let Collected { metrics, mad: _, range: _, mut evidence, oracle_result } = collected;
     let gate_entry = oracle::run_entry(         &spec.gate.command,         &spec.gate.env,
-        spec.oracle.network,         spec.gate.timeout_sec,         work,         &result_file(work),     )?;
+        spec.oracle.network,         spec.gate.timeout_sec,         work,         &result_file(work),
+        oracle_result.as_deref(),     )?;
     let gate_run = gate_entry.run;
     evidence.gate_stdout = blobs.put(&gate_run.stdout)?;
     evidence.gate_stderr = blobs.put(&gate_run.stderr)?;
@@ -60,11 +61,12 @@ fn gate_result(file: Option<&[u8]>) -> std::result::Result<GateResult, String> {
     Ok(parsed.gate) }
 fn collect(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<CollectOutcome> {
     let mut evidence = Evidence::default();
+    let mut oracle_result: Option<Vec<u8>> = None;
     let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut shapes: BTreeMap<String, Metric> = BTreeMap::new();
     for _ in 0..spec.objective.reps {
         let entry = oracle::run_entry(             &spec.oracle.command,             &spec.oracle.env,
-            spec.oracle.network,             spec.oracle.timeout_sec,             work, &result_file(work),         )?;
+            spec.oracle.network,             spec.oracle.timeout_sec,             work, &result_file(work), None         )?;
         let run = entry.run;
         evidence.oracle_stdout.push(blobs.put(&run.stdout)?);
         evidence.oracle_stderr.push(blobs.put(&run.stderr)?);
@@ -74,6 +76,7 @@ fn collect(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<CollectOutcome
         let bytes = match entry.result.as_deref() { Some(bytes) => bytes,             None => {
                 return Ok(CollectOutcome::Invalid { reason: "oracle wrote no result file to LAB_RESULT_FILE".into(),
                     evidence,                 }); } };
+        oracle_result = Some(bytes.to_vec());
         let result: OracleResult = match serde_json::from_slice(bytes) {
             Ok(result) => result,             Err(error) => { return Ok(CollectOutcome::Invalid {
                     reason: format!("oracle result file is not a result JSON: {error}"), evidence,                 }); }
@@ -97,7 +100,7 @@ fn collect(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<CollectOutcome
                 values.iter().cloned().fold(f64::NAN, f64::max) - values.iter().cloned().fold(f64::NAN, f64::min);
             range.insert(name.clone(), spread); } }
     metrics.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(CollectOutcome::Done(Collected { metrics, mad, range, evidence })) }
+    Ok(CollectOutcome::Done(Collected { metrics, mad, range, evidence, oracle_result })) }
 fn execution_failure(run: &RawRun, label: &str, timeout_sec: u64) -> Option<String> { if run.timed_out {
         Some(format!("{label} timed out after {timeout_sec}s")) } else if run.exit_code != Some(0) {
         Some(format!("{label} exited with {:?}", run.exit_code)) } else { None } }

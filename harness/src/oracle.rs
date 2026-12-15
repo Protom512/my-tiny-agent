@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -51,13 +51,25 @@ pub fn execute(     argv: &[String],     cwd: &Path,     extra_env: &BTreeMap<St
     Ok(RawRun { exit_code, timed_out, stdout, stderr, duration_ms: started.elapsed().as_millis() as u64 }) }
 pub struct EntryRun { pub run: RawRun,    pub result: Option<Vec<u8>>, }
 pub const RESULT_FILE_ENV: &str = "LAB_RESULT_FILE";
+pub const ORACLE_RESULT_ENV: &str = "HARNESS_ORACLE_RESULT";
+fn shown_file(result_file: &Path) -> PathBuf { let file = result_file.with_file_name("harness-oracle-result.json");
+    std::path::absolute(&file).unwrap_or(file) }
 pub fn run_entry(     argv: &[String],     env: &BTreeMap<String, String>,     network: Network,
-    timeout_sec: u64,     cwd: &Path,     result_file: &Path, ) -> Result<EntryRun> { remove_if_present(result_file)?;
+    timeout_sec: u64,     cwd: &Path,     result_file: &Path, oracle_result: Option<&[u8]>, ) -> Result<EntryRun> {
+    remove_if_present(result_file)?;
     let mut env = env.clone();
+    env.remove(ORACLE_RESULT_ENV);
+    let shown = match oracle_result { Some(bytes) => { let file = shown_file(result_file);
+            std::fs::write(&file, bytes)?;
+            env.insert(ORACLE_RESULT_ENV.into(), file.to_string_lossy().into_owned());
+            Some(file) }         None => None,     };
     env.insert(RESULT_FILE_ENV.into(), result_file.to_string_lossy().into_owned());
-    let run = execute(argv, cwd, &env, network, timeout_sec, Limits::default())?;
+    let run = match execute(argv, cwd, &env, network, timeout_sec, Limits::default()) { Ok(run) => run,
+        Err(error) => { if let Some(file) = &shown { let _ = std::fs::remove_file(file); }
+            return Err(error); } };
     let result = std::fs::read(result_file).ok();
     remove_if_present(result_file)?;
+    if let Some(file) = &shown { remove_if_present(file)?; }
     Ok(EntryRun { run, result }) }
 fn remove_if_present(path: &Path) -> Result<()> { match std::fs::remove_file(path) {
         Ok(()) => Ok(()),         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

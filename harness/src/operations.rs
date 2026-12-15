@@ -270,6 +270,7 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
     let candidate = format!("cand-{}", Uuid::new_v4().simple());
     let worker = lab.worker(&candidate);
     std::fs::create_dir_all(&worker)?;
+    let subject_file = worker.join("subject.txt");
     let earlier = state.candidates_of(&generation.id);
     let revises = link.revises.as_deref().and_then(|id| earlier.iter().copied().find(|other| other.id == id));
     let failed = earlier.iter().rev().find(|candidate| candidate.gate.is_some())
@@ -282,7 +283,8 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
         candidate: &candidate,         work: &work,         metric: &spec.objective.metric,
         direction: spec.objective.direction,         baseline: baseline.median,
         scope: &generation.scope.current,         task: task.as_deref(),         earlier: &earlier, revises,
-        failed_checks: failed,         started: &rfc3339(worker_started),         limit: &rfc3339(worker_limit),     });
+        failed_checks: failed,         started: &rfc3339(worker_started),         limit: &rfc3339(worker_limit),
+        subject_file: &subject_file,     });
     let prompt_path = worker.join("prompt.md");
     std::fs::write(&prompt_path, &prompt)?;
     let worker_at = std::time::Instant::now();
@@ -295,7 +297,8 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
         if let Some(message) =
             refusal(&run, proposer.timeout_sec, &work, &parent, &snapshot, &generation.scope.universe)?
         { return Err(ProposeError::Refused(message)); }
-        let subject = crate::worker::commit_subject(&run.stdout, &candidate);
+        let subject = crate::worker::subject_from_file(&subject_file)
+            .unwrap_or_else(|| crate::worker::commit_subject(&run.stdout, &candidate));
         let commit = git::commit_all_as(&work, &subject)?
             .ok_or_else(|| ProposeError::Refused("worker left no changes".into()))?;
         let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false, true)?;
@@ -1161,7 +1164,8 @@ mod tests {
             lab.work().display()
         )), "{prompt}");
         assert!(prompt.contains(&format!(
-            "\nYou may edit only: result.json\nDo not run git; the harness commits for you.\n\n## Task\nMake it fast.\n"
+            "\nYou may edit only: result.json\nDo not run git; the harness commits for you.\nSubject file: {}\n\n## Task\nMake it fast.\n",
+            lab.worker(&proposal.candidate).join("subject.txt").display()
         )), "{prompt}");
         let received = fs::read_to_string(root.join("prompt-copy.txt")).unwrap();
         assert_eq!(received.replace("\r\n", "\n"), prompt);

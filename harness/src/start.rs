@@ -136,14 +136,14 @@ fn prove_at(spec: &mut Spec, subject: &Path, head: &str, out: &Path, temp: &Path
     if spread > spec.objective.max_relative_spread { return Err(format!(
             "the oracle is invalid: the relative spread of {name} is {spread:.3}, above the limit {}; the base is not stable",
             spec.objective.max_relative_spread )); }
-    let gate = gate_result(spec, temp)?;
+    let gate = gate_result(spec, temp, measured.oracle_result.as_deref())?;
     if gate.status != GateStatus::Pass {
         return Err(format!("the gate fails on the base: {}", gate.failures.join("; "))); }
     mutant_refused(spec, out, temp)?;
     Ok(Verification { base: metric.value, measured, gate }) }
-fn gate_result(spec: &Spec, work: &Path) -> std::result::Result<GateResult, String> {
+fn gate_result(     spec: &Spec,     work: &Path,     oracle_result: Option<&[u8]>, ) -> std::result::Result<GateResult, String> {
     let file = work.join(".git").join(GATE_RESULT_FILE);
-    let entry = oracle::run_entry(&spec.gate.command, &spec.gate.env, spec.oracle.network, spec.gate.timeout_sec, work, &file)
+    let entry = oracle::run_entry(&spec.gate.command, &spec.gate.env, spec.oracle.network, spec.gate.timeout_sec, work, &file, oracle_result)
         .map_err(|error| format!("the gate crashed: {error}"))?;
     if entry.run.timed_out { return Err(format!("the gate timed out after {}s", spec.gate.timeout_sec)); }
     if entry.run.exit_code != Some(0) { return Err(format!( "the gate exited with code {:?}: {}",
@@ -160,7 +160,7 @@ fn mutant_refused(spec: &Spec, out: &Path, work: &Path) -> std::result::Result<(
         .arg(&patch) .output() .map_err(|error| format!("{} could not be applied: {error}", patch.display()))?;
     if !applied.status.success() { let stderr = String::from_utf8_lossy(&applied.stderr).trim().to_string();
         return Err(format!("{} does not apply: {}", patch.display(), stderr)); }
-    let gate = gate_result(spec, work)?;
+    let gate = gate_result(spec, work, None)?;
     if gate.status != GateStatus::Fail {
         return Err(format!("the gate accepts {}; a gate that passes a mutant proves nothing", patch.display())); }
     Ok(()) }

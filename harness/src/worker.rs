@@ -14,7 +14,7 @@ pub struct Projection<'a> {
     pub candidate: &'a str,     pub work: &'a Path,     pub metric: &'a str,     pub direction: Direction,
     pub baseline: f64,    pub scope: &'a [String],    pub task: Option<&'a [u8]>,    pub earlier: &'a [&'a Candidate],    pub revises: Option<&'a Candidate>,    pub failed_checks: &'a [FailedCheck],
     pub started: &'a str,
-    pub limit: &'a str, }
+    pub limit: &'a str,    pub subject_file: &'a Path, }
 pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
     let header = format!( "# Candidate {id}\n\
          Work directory: {work}\n\
@@ -23,10 +23,11 @@ pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
          Worker started at {started}.\n\
          Worker must stop by {limit}.\n\
          You may edit only: {scope}\n\
-         Do not run git; the harness commits for you.\n",
+         Do not run git; the harness commits for you.\n\
+         Subject file: {subject_file}\n",
         id = p.candidate,         work = p.work.display(),         metric = p.metric,
         direction = word(p.direction),         baseline = number(p.baseline), scope = p.scope.join(", "),
-        started = p.started,         limit = p.limit, );
+        started = p.started,         limit = p.limit,         subject_file = p.subject_file.display(), );
     let mut prompt = header.into_bytes();
     if let Some(task) = p.task.filter(|task| !task.is_empty()) { section(&mut prompt, b"## Task");
         prompt.extend_from_slice(task);
@@ -128,6 +129,10 @@ pub fn out_of_scope(changes: &[impl AsRef<str>], universe: &[String]) -> Vec<Str
     outside }
 fn inside(path: &str, entry: &str) -> bool { let entry = entry.trim_end_matches('/');
     path == entry || path.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/')) }
+pub fn subject_from_file(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let first = text.lines().map(plain_line).find(|line| !line.is_empty())?;
+    (first.chars().count() <= 72).then_some(first) }
 pub fn commit_subject(stdout: &[u8], candidate: &str) -> String {
     let lines: Vec<String> = String::from_utf8_lossy(stdout).lines().map(plain_line).collect();
     lines
@@ -229,6 +234,7 @@ mod tests {
             failed_checks: &[],
             started: "2026-12-13T07:10:11Z",
             limit: "2026-12-13T07:12:31Z",
+            subject_file: Path::new(r"C:\labs\x\worker\cand-c\subject.txt"),
         };
         let prompt = String::from_utf8(prompt(&projection)).unwrap();
         assert_eq!(
@@ -241,6 +247,7 @@ mod tests {
              Worker must stop by 2026-12-13T07:12:31Z.\n\
              You may edit only: src, Cargo.toml\n\
              Do not run git; the harness commits for you.\n\
+             Subject file: C:\\labs\\x\\worker\\cand-c\\subject.txt\n\
              \n\
              ## Task\n\
              Make it fast.\n\
@@ -271,6 +278,7 @@ mod tests {
             failed_checks: &[],
             started: "2026-12-13T07:10:11Z",
             limit: "2026-12-13T07:12:31Z",
+            subject_file: Path::new("/labs/x/worker/cand-a/subject.txt"),
         };
         assert_eq!(
             String::from_utf8(prompt(&projection)).unwrap(),
@@ -281,7 +289,8 @@ mod tests {
              Worker started at 2026-12-13T07:10:11Z.\n\
              Worker must stop by 2026-12-13T07:12:31Z.\n\
              You may edit only: src\n\
-             Do not run git; the harness commits for you.\n"
+             Do not run git; the harness commits for you.\n\
+             Subject file: /labs/x/worker/cand-a/subject.txt\n"
         );
     }
 
@@ -306,6 +315,7 @@ mod tests {
             failed_checks: &with_checks.failed_checks,
             started: "2026-12-13T07:10:11Z",
             limit: "2026-12-13T07:12:31Z",
+            subject_file: Path::new("/labs/x/worker/cand-c/subject.txt"),
         };
         assert_eq!(
             String::from_utf8(prompt(&projection)).unwrap(),
@@ -317,6 +327,7 @@ mod tests {
              Worker must stop by 2026-12-13T07:12:31Z.\n\
              You may edit only: \n\
              Do not run git; the harness commits for you.\n\
+             Subject file: /labs/x/worker/cand-c/subject.txt\n\
              \n\
              ## Failed checks\n\
              check.two reason two\n\
@@ -352,6 +363,23 @@ mod tests {
         assert_eq!(commit_subject(cut.as_bytes(), "cand-x"), "x".repeat(72));
         assert_eq!(commit_subject(b"", "cand-x"), "candidate cand-x");
         assert_eq!(commit_subject(b" \r\n", "cand-x"), "candidate cand-x");
+    }
+
+    #[test]
+    fn the_subject_comes_from_the_file_the_prompt_names() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("subject.txt");
+        fs::write(&file, "\x1b[31m halve \x1b[0m\tthe wait\x07\n\nsecond\n").unwrap();
+        assert_eq!(subject_from_file(&file).as_deref(), Some("halve the wait"));
+        let cut = format!("{}\nshort", "x".repeat(72));
+        fs::write(&file, cut).unwrap();
+        assert_eq!(subject_from_file(&file).as_deref(), Some("x".repeat(72).as_str()));
+        fs::write(&file, format!("{}\nshorter", "y".repeat(73))).unwrap();
+        assert_eq!(subject_from_file(&file), None);
+        fs::write(&file, "\n\n").unwrap();
+        assert_eq!(subject_from_file(&file), None);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
