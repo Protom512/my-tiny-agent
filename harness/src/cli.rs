@@ -90,7 +90,7 @@ pub fn init_command(args: &[String]) -> HResult<ExitCode> {
         (Some(spec), Some(lab)) => (spec.clone(), lab.clone()),         _ => return Ok(usage_error(usage)), };
     let subject = match parsed.value("--subject") {
         Some(subject) => subject.to_string(),         None => return Ok(usage_error(usage)),     };
-    let opened = operations::init(Path::new(&spec), Path::new(&lab), Path::new(&subject))?;
+    let opened = operations::init(Path::new(&spec), Path::new(&lab), Path::new(&subject), None)?;
     report::write_state(Path::new(&lab))?;
     print_json(&serde_json::json!({ "generation": opened.generation, "base": opened.base, }))?;
     Ok(ExitCode::SUCCESS) }

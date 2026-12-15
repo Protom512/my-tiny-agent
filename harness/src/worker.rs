@@ -129,9 +129,27 @@ pub fn out_of_scope(changes: &[impl AsRef<str>], universe: &[String]) -> Vec<Str
 fn inside(path: &str, entry: &str) -> bool { let entry = entry.trim_end_matches('/');
     path == entry || path.strip_prefix(entry).is_some_and(|rest| rest.starts_with('/')) }
 pub fn commit_subject(stdout: &[u8], candidate: &str) -> String {
-    String::from_utf8_lossy(stdout) .lines() .map(plain_line)
-        .find(|line| !line.is_empty() && line.chars().count() <= 72)
-        .unwrap_or_else(|| format!("candidate {candidate}")) }
+    let lines: Vec<String> = String::from_utf8_lossy(stdout).lines().map(plain_line).collect();
+    lines
+        .iter()
+        .filter_map(|line| marked_subject(line))
+        .last()
+        .unwrap_or_else(|| {
+            lines
+                .iter()
+                .find(|line| !line.is_empty() && line.chars().count() <= 72)
+                .cloned()
+                .unwrap_or_else(|| format!("candidate {candidate}"))
+        })
+}
+fn marked_subject(line: &str) -> Option<String> {
+    let (head, rest) = line.split_at_checked("subject:".len())?;
+    if !head.eq_ignore_ascii_case("subject:") {
+        return None;
+    }
+    let subject = rest.trim();
+    (!subject.is_empty() && subject.chars().count() <= 72).then(|| subject.to_string())
+}
 fn plain_line(line: &str) -> String {
     strip_ansi(line) .chars() .map(|c| if c.is_control() { ' ' } else { c }) .collect::<String>()
         .split_whitespace() .collect::<Vec<&str>>() .join(" ") }
@@ -341,6 +359,19 @@ mod tests {
         assert_eq!(commit_subject(b"\x1b[31m  halve \x1b[0m ms\x07\n", "cand-x"), "halve ms");
         assert_eq!(commit_subject(b"\x1b[7m\x1b[0m\nhalve ms\n", "cand-x"), "halve ms");
         assert_eq!(commit_subject(b"\x1b halve\x7f ms\n", "cand-x"), "halve ms");
+    }
+
+    #[test]
+    fn commit_subject_comes_from_the_last_marked_line() {
+        assert_eq!(commit_subject(b"status done\nSubject: halve the wait\n", "cand-x"), "halve the wait");
+        assert_eq!(commit_subject(b"subject: first\nsubject: second\n", "cand-x"), "second");
+        assert_eq!(commit_subject(b"SUBJECT: upper\nplain\n", "cand-x"), "upper");
+        assert_eq!(commit_subject(b"Subject:\nmarked before\nsubject: named\n", "cand-x"), "named");
+        assert_eq!(commit_subject(b"subject: named\nsubject:\n", "cand-x"), "named");
+        let long = format!("subject: {}\nsubject: short", "x".repeat(80));
+        assert_eq!(commit_subject(long.as_bytes(), "cand-x"), "short");
+        assert_eq!(commit_subject(b"status\nno marker here\n", "cand-x"), "status");
+        assert_eq!(commit_subject(b"subjectless: not a marker\n", "cand-x"), "subjectless: not a marker");
     }
 
     fn stub(dir: &Path, script: &str) {

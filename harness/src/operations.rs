@@ -29,7 +29,12 @@ pub(crate) fn flush_narration() {
 }
 #[derive(Debug)]
 pub struct Opened { pub generation: String,     pub base: String, }
-pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened> {
+pub fn init(
+    spec_path: &Path,
+    lab_root: &Path,
+    subject: &Path,
+    proved: Option<(BaselineMeasurement, u32)>,
+) -> Result<Opened> {
     let (spec, spec_hash) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
     verify_commit(subject, &spec.generation.base_commit)?;
@@ -45,16 +50,22 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
     if spec_path != lab.spec() { std::fs::copy(spec_path, lab.spec())?; }
     git::clone_at(subject, &lab.work(), &spec.generation.base_commit)?;
     let generation = format!("gen-{}", Uuid::new_v4().simple());
-    let mut zero: Option<(BaselineMeasurement, f64)> = None;
+    let mut zero: Option<(BaselineMeasurement, f64, u32)> = None;
     if let Some(target) = spec.objective.target {
-        let baseline_at = std::time::Instant::now();
-        let measured = match measure::baseline(&spec, &lab.work(), &lab.blobs())? {
-            BaselineOutcome::Measured(measured) => measured,
-            BaselineOutcome::Crash { reason, .. } => {
-                return Err(Error::Runner(format!("baseline crashed: {reason}")));
-            }
-            BaselineOutcome::Invalid { reason, .. } => {
-                return Err(Error::Runner(format!("baseline invalid: {reason}")));
+        let (measured, reps, spent) = match proved {
+            Some((measured, reps)) => (measured, reps, 0.0),
+            None => {
+                let baseline_at = std::time::Instant::now();
+                let measured = match measure::baseline(&spec, &lab.work(), &lab.blobs())? {
+                    BaselineOutcome::Measured(measured) => measured,
+                    BaselineOutcome::Crash { reason, .. } => {
+                        return Err(Error::Runner(format!("baseline crashed: {reason}")));
+                    }
+                    BaselineOutcome::Invalid { reason, .. } => {
+                        return Err(Error::Runner(format!("baseline invalid: {reason}")));
+                    }
+                };
+                (measured, spec.objective.reps, baseline_at.elapsed().as_secs_f64())
             }
         };
         let value = measured
@@ -70,7 +81,7 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
                 target
             )));
         }
-        zero = Some((measured, baseline_at.elapsed().as_secs_f64()));
+        zero = Some((measured, spent, reps));
     }
     lab.append(         &mut state,         Event::with_generation(             Some(generation.clone()),
         EventBody::GenerationOpened(GenerationOpened {
@@ -80,10 +91,10 @@ pub fn init(spec_path: &Path, lab_root: &Path, subject: &Path) -> Result<Opened>
             base_commit: spec.generation.base_commit.clone(),
             budget: spec.generation.budget.clone(),                 scope: spec.generation.scope.clone(),
         }),         )?,     )?;
-    if let Some((measured, spent)) = zero {
+    if let Some((measured, spent, reps)) = zero {
         charge(&lab, &mut state, spent)?;
         lab.append(         &mut state,         Event::with_generation(             Some(generation.clone()),
-            EventBody::BaselineMeasured(BaselineMeasured { epoch: 0,                 reps: spec.objective.reps,
+            EventBody::BaselineMeasured(BaselineMeasured { epoch: 0,                 reps,
                 metrics: measured.metrics,                 mad: measured.mad,
                 model_state: spec.model_state(),             }),         )?,     )?;
     }
@@ -900,7 +911,7 @@ mod tests {
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
 
-        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
         assert_eq!(opened.base, base);
         let state = Lab::new(&lab).state().unwrap();
         assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
@@ -931,7 +942,7 @@ mod tests {
         let advanced = git::commit_all(&subject, "advance outside the loop").unwrap().unwrap();
         write_spec(&spec_path, &advanced);
         fs::rename(&archived, Lab::new(&lab).work()).unwrap();
-        let reopened = init(&spec_path, &lab, &subject).unwrap();
+        let reopened = init(&spec_path, &lab, &subject, None).unwrap();
         assert_ne!(reopened.generation, opened.generation);
         let state = Lab::new(&lab).state().unwrap();
         assert_eq!(state.generations.len(), 2);
@@ -951,7 +962,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
-        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
 
         let work = Lab::new(&lab).work();
         fs::write(work.join("result.json"), improved(50.0)).unwrap();
@@ -981,7 +992,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
         let evaluation = evaluate(&spec_path, &lab, None).unwrap();
         assert_eq!(evaluation.verdict, Verdict::RejectMetric);
         close_generation(&lab).unwrap();
@@ -1000,7 +1011,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec_with_iterations(&spec_path, &base, 2);
-        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
 
         let first = evaluate(&spec_path, &lab, None).unwrap();
         assert_eq!((first.verdict, first.closed), (Verdict::RejectMetric, None));
@@ -1015,7 +1026,7 @@ mod tests {
         let error = evaluate(&spec_path, &lab, None).unwrap_err().to_string();
         assert!(error.contains("no generation is open"), "{error}");
 
-        let reopened = init(&spec_path, &lab, &subject).unwrap();
+        let reopened = init(&spec_path, &lab, &subject, None).unwrap();
         let closed = close_generation(&lab).unwrap();
         assert_eq!((closed.generation, closed.reason), (reopened.generation, CloseReason::Human));
         assert!(closed.archive.join("code").exists());
@@ -1035,7 +1046,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let work = Lab::new(&lab).work();
         fs::write(work.join("result.json"), improved(50.0)).unwrap();
@@ -1081,7 +1092,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let work = Lab::new(&lab).work();
         fs::write(work.join("result.json"), improved(50.0)).unwrap();
@@ -1117,7 +1128,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, "improve", 30);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
         let task = root.join("task.md");
         fs::write(&task, "Make it fast.\n").unwrap();
 
@@ -1177,7 +1188,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
         assert!(error.contains("spec has no proposer block"), "{error}");
@@ -1215,7 +1226,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, mode, timeout_sec);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
         assert_eq!(error, message);
@@ -1257,7 +1268,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, "stage", 30);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let proposal = propose(&spec_path, &lab, None).unwrap();
         assert_eq!(proposal.verdict, Verdict::Keep);
@@ -1284,7 +1295,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, "move-head", 30);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
         assert_eq!(error, "worker moved HEAD");
@@ -1305,7 +1316,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, "repo-config", 30);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let before = git::snapshot_repo(&Lab::new(&lab).work()).unwrap();
         let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
@@ -1327,7 +1338,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         for (mode, leftover) in [("nested", "nested"), ("ignore", "hidden.txt")] {
             write_proposer_spec(&spec_path, &base, mode, 30);
@@ -1349,7 +1360,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, "hold-stdin", 30);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
         let task = root.join("task.md");
         fs::write(&task, format!("Make it fast.\n{}\n", "x".repeat(120_000))).unwrap();
 
@@ -1375,7 +1386,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, "stray", 30);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
         assert_eq!(error, "worker edited out of scope: stray.txt");
@@ -1394,7 +1405,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, "ansi", 30);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let proposal = propose(&spec_path, &lab, None).unwrap();
         assert_eq!(proposal.verdict, Verdict::Keep);
@@ -1411,7 +1422,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec_with_seconds(&spec_path, &base, "slow", 30, 2);
-        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
 
         let proposal = propose(&spec_path, &lab, None).unwrap();
         assert_eq!(proposal.verdict, Verdict::Keep);
@@ -1435,7 +1446,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         for (proposer, message) in [
             (None, "spec has no proposer block"),
@@ -1467,7 +1478,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let work = Lab::new(&lab).work();
         fs::write(work.join("result.json"), improved(50.0)).unwrap();
@@ -1509,7 +1520,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let work = Lab::new(&lab).work();
         for ms in [50.0, 60.0] {
@@ -1555,7 +1566,7 @@ mod tests {
             spec["objective"]["target"] = 100.0.into();
             spec
         });
-        let error = init(&spec_path, &lab, &subject).unwrap_err().to_string();
+        let error = init(&spec_path, &lab, &subject, None).unwrap_err().to_string();
         assert!(error.contains("objective.target 100"), "{error}");
 
         let state = Lab::new(&lab).state().unwrap();
@@ -1568,7 +1579,7 @@ mod tests {
             spec["objective"]["target"] = 50.0.into();
             spec
         });
-        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
         let state = Lab::new(&lab).state().unwrap();
         assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
         assert_eq!(state.generations.len(), 1);
@@ -1588,7 +1599,7 @@ mod tests {
             spec["objective"]["target"] = 50.0.into();
             spec
         });
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let work = Lab::new(&lab).work();
         fs::write(work.join("result.json"), improved(50.0)).unwrap();
@@ -1628,7 +1639,7 @@ mod tests {
         assert_eq!((run.stopped, run.runs), (rules::LoopStop::Closed, 0));
         assert!(run.generation.is_none() && run.results.is_empty() && run.closed.is_none());
 
-        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
         close_generation(&lab).unwrap();
         let run = loop_propose(&spec_path, &lab, &task, None, 0).unwrap();
         assert_eq!(run.generation.as_deref(), Some(opened.generation.as_str()));
@@ -1654,7 +1665,7 @@ mod tests {
         let mut spec: serde_json::Value = serde_json::from_slice(&fs::read(&spec_path).unwrap()).unwrap();
         spec["generation"]["budget"]["maxIterations"] = 1.into();
         write_spec_json(&spec_path, spec);
-        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
         let task = root.join("task.md");
         fs::write(&task, "Make it fast.\n").unwrap();
 
@@ -1693,7 +1704,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, "broken-then-fixed", 30);
-        let opened = init(&spec_path, &lab, &subject).unwrap();
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
         let task = root.join("task.md");
         fs::write(&task, "Make it fast.\n").unwrap();
 
@@ -1727,7 +1738,7 @@ mod tests {
         fs::write(&task, "Make it fast.\n").unwrap();
 
         write_proposer_spec(&spec_path, &base, "fail", 30);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
 
         let run = loop_propose(&spec_path, &lab, &task, Some(3), 0).unwrap();
         assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 3));
@@ -1755,7 +1766,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_proposer_spec(&spec_path, &base, "improve", 30);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
         let task = root.join("task.md");
         fs::write(&task, "Make it fast.\n").unwrap();
         fs::write(Lab::new(&lab).work().join("stray.txt"), "dirty").unwrap();
@@ -1789,7 +1800,7 @@ mod tests {
             }
         });
         write_spec_json(&spec_path, spec);
-        init(&spec_path, &lab, &subject).unwrap();
+        init(&spec_path, &lab, &subject, None).unwrap();
         fs::write(&task, "Make it fast.\n").unwrap();
 
         let error = loop_propose(&spec_path, &lab, &task, Some(2), 0).unwrap_err().to_string();

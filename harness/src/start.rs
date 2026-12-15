@@ -7,14 +7,14 @@ use serde::Deserialize;
 use uuid::Uuid;
 use crate::cli::{parse_args, print_json, usage_error};
 use crate::git;
-use crate::measure::{self, BaselineOutcome};
+use crate::measure::{self, BaselineMeasurement, BaselineOutcome};
 use crate::operations;
 use crate::oracle;
 use crate::spec::{ProposerSpec, Spec};
 use crate::worker;
-const BASE_REPS: u32 = 5;
+const BASE_REPS: u32 = 3;
 const GATE_RESULT_FILE: &str = "start-gate-result.json";
-struct Verification { base: f64,     gate: GateResult, }
+struct Verification { base: f64,     measured: BaselineMeasurement,     gate: GateResult, }
 #[derive(Deserialize)]
 struct GateFile { gate: GateResult, }
 pub fn command(args: &[String]) -> Result<ExitCode> {
@@ -66,7 +66,9 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let (mut spec, _) = Spec::load(&out.join("spec.json"))
         .map_err(|error| Error::Runner(format!("cannot read the drafted spec.json: {error}")))?;
     let proven = prove(&mut spec, &subject, &head, &out).map_err(Error::Runner)?;
-    if approve { operations::init(&out.join("spec.json"), &out, &subject)?; }
+    if approve {
+        operations::init(&out.join("spec.json"), &out, &subject, Some((proven.measured, BASE_REPS)))?;
+    }
     let mut files: Vec<String> = std::fs::read_dir(&out)
         .map_err(|error| Error::Runner(format!("cannot list the output directory: {error}")))?
         .filter_map(|entry| entry.ok()) .map(|entry| entry.file_name().to_string_lossy().into_owned())
@@ -138,7 +140,7 @@ fn prove_at(spec: &mut Spec, subject: &Path, head: &str, out: &Path, temp: &Path
     if gate.status != GateStatus::Pass {
         return Err(format!("the gate fails on the base: {}", gate.failures.join("; "))); }
     mutant_refused(spec, out, temp)?;
-    Ok(Verification { base: metric.value, gate }) }
+    Ok(Verification { base: metric.value, measured, gate }) }
 fn gate_result(spec: &Spec, work: &Path) -> std::result::Result<GateResult, String> {
     let file = work.join(".git").join(GATE_RESULT_FILE);
     let entry = oracle::run_entry(&spec.gate.command, &spec.gate.env, spec.oracle.network, spec.gate.timeout_sec, work, &file)
