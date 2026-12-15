@@ -297,6 +297,18 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
 pub fn proposal_json(proposal: &Proposal) -> serde_json::Value { serde_json::json!({ "candidate": proposal.candidate,
         "commit": proposal.commit, "verdict": proposal.verdict, "reason": proposal.reason, "closed": proposal.closed,
         "prompt": proposal.prompt, }) }
+pub struct RunGuard { alive: PathBuf }
+impl Drop for RunGuard { fn drop(&mut self) { let _ = std::fs::remove_file(&self.alive); } }
+pub fn run_guard(lab_root: &Path) -> Result<RunGuard> {
+    let lab = Lab::new(lab_root);
+    let alive = lab.root().join("run.alive");
+    if alive.exists() {
+        let work = lab.work();
+        if work.exists() && !git::is_clean(&work)? {
+            let head = git::head(&work)?;
+            git::discard_changes(&work, &head)?; } }
+    std::fs::write(&alive, &[])?;
+    Ok(RunGuard { alive }) }
 #[derive(Debug)]
 pub struct LoopRun {    pub generation: Option<String>,     pub stopped: rules::LoopStop,     pub runs: usize,
     pub results: Vec<serde_json::Value>,    pub closed: Option<CloseReason>, }

@@ -137,6 +137,7 @@ pub fn run_command(args: &[String]) -> HResult<ExitCode> {
     let task = task_of(&parsed, &lab).map_err(Error::Runner)?;
     lab_of(&lab)?;
     let _run_lock = run_lock(&lab)?;
+    let _alive = operations::run_guard(Path::new(&lab))?;
     let outcome = operations::loop_propose(         &spec_of(&lab),         Path::new(&lab),         &task,
         runs.map(|count| count as usize),         wait.unwrap_or(0),     )?;
     let stopped = match outcome.stopped { LoopStop::Closed => "closed", LoopStop::Budget => "budget",
@@ -190,7 +191,6 @@ pub fn status_command(args: &[String]) -> HResult<ExitCode> {
     if let Some(subject) = parsed.value("--subject") {
         value["landed"] = serde_json::json!(crate::operations::landed(Path::new(&lab), Path::new(subject))?); }
     print_json(&value)?;
-    report::write_document(Path::new(&lab), &summary)?;
     Ok(ExitCode::SUCCESS) }
 pub fn measure_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "measure", &["--work"], &[]);
