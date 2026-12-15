@@ -12,7 +12,6 @@ use crate::operations;
 use crate::oracle;
 use crate::spec::{ProposerSpec, Spec};
 use crate::worker;
-const BASE_REPS: u32 = 3;
 const GATE_RESULT_FILE: &str = "start-gate-result.json";
 struct Verification { base: f64,     measured: BaselineMeasurement,     gate: GateResult, }
 #[derive(Deserialize)]
@@ -65,9 +64,12 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
         "the drafting agent wrote no spec.json in {}", out.display()))); }
     let (mut spec, _) = Spec::load(&out.join("spec.json"))
         .map_err(|error| Error::Runner(format!("cannot read the drafted spec.json: {error}")))?;
+    let requested = spec.objective.reps;
+    if !reused { spec.objective.reps = requested.max(3); }
     let proven = prove(&mut spec, &subject, &head, &out).map_err(Error::Runner)?;
+    if !reused { write_reps(&out.join("spec.json"), spec.objective.reps)?; }
     if approve {
-        operations::init(&out.join("spec.json"), &out, &subject, Some((proven.measured, BASE_REPS)))?;
+        operations::init(&out.join("spec.json"), &out, &subject, Some((proven.measured, spec.objective.reps)))?;
     }
     let mut files: Vec<String> = std::fs::read_dir(&out)
         .map_err(|error| Error::Runner(format!("cannot list the output directory: {error}")))?
@@ -82,13 +84,29 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
         "task.md carries the committing rule: Do not commit and do not stage".to_string(),
         format!("the editable scope of the draft: {scope:?}"), ];
     let report = serde_json::json!({ "lab": out.display().to_string(),
-        "metric": { "name": spec.objective.metric, "baseValue": proven.base, "reps": spec.objective.reps },
+        "metric": { "name": spec.objective.metric, "baseValue": proven.base, "reps": requested },
         "gate": proven.gate, "files": files, "agent": agent_summary, "needsApproval": needs, });
     print_json(&report)?;
     eprintln!( "drafted {} for {} at {}; the base {} is {}; the gate passed on the base and refused mutant.patch{}",
         out.display(), subject.display(), head, spec.objective.metric, proven.base,
         if approve { "; the generation is open" } else { "" } );
     Ok(ExitCode::SUCCESS) }
+fn write_reps(path: &Path, reps: u32) -> Result<()> {
+    let bytes = std::fs::read(path)
+        .map_err(|error| Error::Runner(format!("cannot reread {}: {error}", path.display())))?;
+    let mut document: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|error| Error::Runner(format!("cannot reread the drafted spec.json: {error}")))?;
+    let current = document.get("objective").and_then(|objective| objective.get("reps"))
+        .and_then(serde_json::Value::as_u64);
+    if current == Some(u64::from(reps)) { return Ok(()); }
+    let objective = document.get_mut("objective")
+        .ok_or_else(|| Error::Runner("the drafted spec.json has no objective".into()))?;
+    objective["reps"] = serde_json::json!(reps);
+    let text = serde_json::to_string_pretty(&document)
+        .map_err(|error| Error::Runner(format!("cannot restate the drafted spec.json: {error}")))?;
+    std::fs::write(path, format!("{text}\n"))
+        .map_err(|error| Error::Runner(format!("cannot rewrite {}: {error}", path.display())))?;
+    Ok(()) }
 fn load_agent(agent_path: Option<&Path>) -> Result<ProposerSpec> { let agent_path =
         agent_path.ok_or_else(|| Error::Runner("harness start needs --agent <agent.json>".into()))?;
     let bytes = std::fs::read(agent_path)
@@ -120,13 +138,10 @@ fn prove_at(spec: &mut Spec, subject: &Path, head: &str, out: &Path, temp: &Path
     git::clone_at(subject, temp, head).map_err(|error| {
         format!("cannot check the subject out at {head} into a temporary directory: {error}") })?;
     let blobs = BlobStore::new(temp.join("blobs"));
-    let reported_reps = spec.objective.reps;
-    spec.objective.reps = BASE_REPS;
     let measured = match measure::baseline(spec, temp, &blobs) { Ok(BaselineOutcome::Measured(measured)) => measured,
         Ok(BaselineOutcome::Crash { reason, .. }) => return Err(format!("the oracle crashed: {reason}")),
         Ok(BaselineOutcome::Invalid { reason, .. }) => { return Err(format!("the oracle is invalid: {reason}")) }
         Err(error) => return Err(error.to_string()),     };
-    spec.objective.reps = reported_reps;
     let name = &spec.objective.metric;
     let metric = measured .metrics .iter() .find(|metric| &metric.name == name)
         .ok_or_else(|| format!("the oracle is invalid: {name} is missing from its output"))?;

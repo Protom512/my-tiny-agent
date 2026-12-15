@@ -22,6 +22,7 @@ struct Collected { metrics: Vec<Metric>,     mad: BTreeMap<String, f64>,     ran
     evidence: Evidence,     oracle_result: Option<Vec<u8>>, }
 enum CollectOutcome { Done(Collected),     Crash { reason: String, evidence: Evidence },
     Invalid { reason: String, evidence: Evidence }, }
+const MEASURE_BUDGET_SECS: f64 = 6.0;
 pub fn baseline(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<BaselineOutcome> {
     Ok(match collect(spec, work, blobs)? {
         CollectOutcome::Done(collected) => BaselineOutcome::Measured(BaselineMeasurement {
@@ -64,10 +65,15 @@ fn collect(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<CollectOutcome
     let mut oracle_result: Option<Vec<u8>> = None;
     let mut samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut shapes: BTreeMap<String, Metric> = BTreeMap::new();
-    for _ in 0..spec.objective.reps {
+    let mut spent_ms: u64 = 0;
+    let mut last_ms: u64 = 0;
+    for index in 0..spec.objective.reps {
+        if index > 0 && (spent_ms + last_ms) as f64 / 1000.0 > MEASURE_BUDGET_SECS { break; }
         let entry = oracle::run_entry(             &spec.oracle.command,             &spec.oracle.env,
             spec.oracle.network,             spec.oracle.timeout_sec,             work, &result_file(work), None         )?;
         let run = entry.run;
+        last_ms = run.duration_ms;
+        spent_ms += run.duration_ms;
         evidence.oracle_stdout.push(blobs.put(&run.stdout)?);
         evidence.oracle_stderr.push(blobs.put(&run.stderr)?);
         evidence.duration_ms += run.duration_ms;
