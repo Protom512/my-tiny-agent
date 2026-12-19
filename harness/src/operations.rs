@@ -565,6 +565,21 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
                 if report.undiscriminated() { Verdict::Undiscriminated } else { verdict }
             } else { verdict };
             let failed_checks = parse_failed_checks(&lab.blobs(), &measured.evidence);
+            let verdict = if verdict == Verdict::Keep && !failed_checks.is_empty() {
+                if state.revision_depth(&candidate) < generation.budget.revision_cap as usize {
+                    narrate(format!(
+                        "candidate {candidate} keeps a failing check ({}), awaiting a revision",
+                        failed_checks.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
+                    ));
+                    Verdict::Revise
+                } else {
+                    narrate(format!(
+                        "candidate {candidate} keeps a failing check ({}), rejecting",
+                        failed_checks.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", ")
+                    ));
+                    Verdict::RejectMetric
+                }
+            } else { verdict };
             charge(lab, state, measured_seconds)?;
             lab.append(                 state,                 Event::with_generation(
                     Some(generation.id.clone()), EventBody::CandidateMeasured(CandidateMeasured {
@@ -1011,6 +1026,49 @@ mod tests {
         let error = promote(&spec_path, &lab, &subject, false).unwrap_err().to_string();
         assert!(error.contains("keep"), "{error}");
         assert_eq!(git::head(&subject).unwrap(), base);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_keep_with_a_failing_check_awaits_a_revision() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        fs::write(
+            subject.join("oracle.cmd"),
+            concat!(
+                "@echo off\r\n",
+                "copy /Y result.json \"%LAB_RESULT_FILE%\" >nul\r\n",
+                "if exist noisy.flag echo FAIL guard_tests flaky-noise\r\n",
+            ),
+        )
+        .unwrap();
+        git::run(&subject, &["add", "oracle.cmd"]).unwrap();
+        git::run(&subject, &["commit", "--quiet", "--amend", "--no-edit"]).unwrap();
+        let base = git::head(&subject).unwrap();
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
+
+        let work = Lab::new(&lab).work();
+        fs::write(work.join("result.json"), improved(50.0)).unwrap();
+        fs::write(work.join("noisy.flag"), "on").unwrap();
+        let candidate = git::commit_all(&work, "halve ms").unwrap().unwrap();
+
+        let evaluation = evaluate(&spec_path, &lab, Some(&candidate)).unwrap();
+        assert_eq!(evaluation.verdict, Verdict::Revise);
+        let state = Lab::new(&lab).state().unwrap();
+        assert!(state.frontier.is_none());
+        assert_eq!(awaiting_revision(&state, &opened.generation).len(), 1);
+
+        let revised = { fs::remove_file(work.join("noisy.flag")).unwrap();
+            fs::write(work.join("result.json"), improved(45.0)).unwrap();
+            git::commit_all(&work, "halve ms again").unwrap().unwrap() };
+        let revision = revise(&spec_path, &lab, Some(&revised), None).unwrap();
+        assert_eq!(revision.verdict, Verdict::Keep);
+        let state = Lab::new(&lab).state().unwrap();
+        assert_eq!(awaiting_revision(&state, &opened.generation).len(), 0);
         fs::remove_dir_all(root).unwrap();
     }
 
