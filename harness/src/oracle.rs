@@ -58,6 +58,9 @@ pub fn run_entry(     argv: &[String],     env: &BTreeMap<String, String>,     n
     timeout_sec: u64,     cwd: &Path,     result_file: &Path, oracle_result: Option<&[u8]>, ) -> Result<EntryRun> {
     remove_if_present(result_file)?;
     let mut env = env.clone();
+    if !env.contains_key("HARNESS_BIN") {
+        if let Ok(exe) = std::env::current_exe() {
+            env.insert("HARNESS_BIN".into(), exe.to_string_lossy().into_owned()); } }
     env.remove(ORACLE_RESULT_ENV);
     let shown = match oracle_result { Some(bytes) => { let file = shown_file(result_file);
             std::fs::write(&file, bytes)?;
