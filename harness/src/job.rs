@@ -8,7 +8,7 @@ use windows_sys::Win32::System::JobObjects::{
     TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_JOB_TIME,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_PROCESS_MEMORY, };
-use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 #[link(name = "ntdll")]
 unsafe extern "system" { fn NtResumeProcess(process_handle: HANDLE) -> i32; }
 #[derive(Debug, Clone, Copy)]
@@ -36,7 +36,7 @@ impl Job { pub fn create(limits: Limits) -> std::io::Result<Self> {
         if ok == 0 { return Err(std::io::Error::last_os_error()); }
         Ok(job) }
     pub fn spawn(&self, command: &mut Command) -> std::io::Result<Child> { use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_SUSPENDED);
+        command.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         let child = command.spawn()?;
         let process = child.as_raw_handle() as HANDLE;
         let assigned = unsafe { AssignProcessToJobObject(self.handle(), process) };
