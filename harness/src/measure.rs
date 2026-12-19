@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use harness_core::blob::BlobStore;
 use harness_core::judge::BaselineStats;
-use harness_core::result::{GateResult, Metric, OracleResult, Timing, SCHEMA_VERSION};
+use harness_core::result::{GateCheckResult, GateResult, GateStatus, Metric, OracleResult, Timing, SCHEMA_VERSION};
 use harness_core::Result;
 use serde::Deserialize;
 use crate::oracle::{self, RawRun};
@@ -39,16 +39,44 @@ pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
         CollectOutcome::Crash { reason, evidence } => return Ok(Outcome::Crash { reason, evidence }),
         CollectOutcome::Invalid { reason, evidence } => { return Ok(Outcome::Invalid { reason, evidence }); } };
     let Collected { metrics, mad: _, range: _, mut evidence, oracle_result } = collected;
-    let gate_entry = oracle::run_entry(         &spec.gate.command,         &spec.gate.env,
-        spec.oracle.network,         spec.gate.timeout_sec,         work,         &result_file(work),
-        oracle_result.as_deref(),     )?;
-    let gate_run = gate_entry.run;
-    evidence.gate_stdout = blobs.put(&gate_run.stdout)?;
-    evidence.gate_stderr = blobs.put(&gate_run.stderr)?;
-    if let Some(reason) = execution_failure(&gate_run, "gate", spec.gate.timeout_sec) {
-        return Ok(Outcome::Crash { reason, evidence }); }
-    let gate = match gate_result(gate_entry.result.as_deref()) {
-        Ok(gate) => gate,         Err(reason) => return Ok(Outcome::Invalid { reason, evidence }),     };
+    let gate = if spec.gate.checks.is_empty() {
+        let gate_entry = oracle::run_entry(             &spec.gate.command,             &spec.gate.env,
+            spec.oracle.network,             spec.gate.timeout_sec,             work,             &result_file(work),
+            oracle_result.as_deref(),         )?;
+        let gate_run = gate_entry.run;
+        evidence.gate_stdout = blobs.put(&gate_run.stdout)?;
+        evidence.gate_stderr = blobs.put(&gate_run.stderr)?;
+        if let Some(reason) = execution_failure(&gate_run, "gate", spec.gate.timeout_sec) {
+            return Ok(Outcome::Crash { reason, evidence }); }
+        match gate_result(gate_entry.result.as_deref()) {
+            Ok(gate) => gate,             Err(reason) => return Ok(Outcome::Invalid { reason, evidence }),         }
+    } else {
+        let mut all_stdout = String::new();
+        let mut all_stderr = String::new();
+        let mut failures: Vec<String> = Vec::new();
+        let mut checks: Vec<GateCheckResult> = Vec::new();
+        for check in &spec.gate.checks {
+            let entry = oracle::run_entry(                 &check.command,                 &check.env,
+                spec.oracle.network,                 check.timeout_sec,                 work,                 &result_file(work),
+                oracle_result.as_deref(),             )?;
+            let run = entry.run;
+            all_stdout.push_str(&format!("=== {} ===\n", check.name));
+            all_stdout.push_str(&String::from_utf8_lossy(&run.stdout));
+            all_stdout.push('\n');
+            all_stderr.push_str(&format!("=== {} ===\n", check.name));
+            all_stderr.push_str(&String::from_utf8_lossy(&run.stderr));
+            all_stderr.push('\n');
+            if let Some(reason) = execution_failure(&run, &format!("gate check {}", check.name), check.timeout_sec) {
+                return Ok(Outcome::Crash { reason, evidence }); }
+            let result = match gate_result(entry.result.as_deref()) {
+                Ok(result) => result,                 Err(reason) => {
+                    return Ok(Outcome::Invalid { reason: format!("{}: {reason}", check.name), evidence });                 }             };
+            for failure in &result.failures { failures.push(format!("{}: {failure}", check.name)); }
+            checks.push(GateCheckResult { name: check.name.clone(), status: result.status, failures: result.failures.clone() }); }
+        evidence.gate_stdout = blobs.put(all_stdout.as_bytes())?;
+        evidence.gate_stderr = blobs.put(all_stderr.as_bytes())?;
+        let status = if checks.iter().all(|check| check.status == GateStatus::Pass) { GateStatus::Pass } else { GateStatus::Fail };
+        GateResult { status, failures, checks: Some(checks) }     };
     Ok(Outcome::Measured(Measurement { result: OracleResult {
             schema_version: SCHEMA_VERSION,             metrics,             gate,
             timing: Timing { wall_ms: Some(evidence.duration_ms) },             artifacts: Vec::new(),
@@ -136,6 +164,11 @@ mod tests {
         "echo {\"schemaVersion\":1,\"gate\":{\"status\":\"fail\",\"failures\":[\"always fails\"]}} > \"%LAB_RESULT_FILE%\"\r\n",
         "exit /b 0\r\n"
     );
+    const GATE_PASS_CMD: &str = concat!(
+        "@echo off\r\n",
+        "echo {\"schemaVersion\":1,\"gate\":{\"status\":\"pass\",\"failures\":[]}} > \"%LAB_RESULT_FILE%\"\r\n",
+        "exit /b 0\r\n"
+    );
     const GATE_SILENT_CMD: &str =
         "@echo off\r\necho {\"schemaVersion\":1} > \"%LAB_RESULT_FILE%\"\r\nexit /b 0\r\n";
 
@@ -150,6 +183,7 @@ mod tests {
         for (name, body) in [
             ("oracle.cmd", ORACLE_CMD),
             ("gate-fail.cmd", GATE_FAIL_CMD),
+            ("gate-pass.cmd", GATE_PASS_CMD),
             ("gate-silent.cmd", GATE_SILENT_CMD),
         ] {
             fs::write(work.join(name), body).unwrap();
@@ -200,6 +234,70 @@ mod tests {
         };
         assert_eq!(measurement.result.gate.status, GateStatus::Fail);
         assert_eq!(measurement.result.gate.failures, ["always fails"]);
+    }
+
+    fn spec_with_checks(oracle_command: &[&str], checks: serde_json::Value) -> Spec {
+        let argv =
+            |values: &[&str]| -> Vec<String> { values.iter().map(|value| value.to_string()).collect() };
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "generation": {
+                "class": "tune",
+                "baseCommit": "unused",
+                "budget": { "maxIterations": 10, "maxSeconds": 60, "maxTokens": 1000, "revisionCap": 2 },
+                "scope": { "universe": ["result.json"], "current": ["result.json"] }
+            },
+            "objective": {
+                "metric": "ms", "direction": "lower", "reps": 3,
+                "minEffect": 0.02, "maxRelativeSpread": 0.1
+            },
+            "oracle": {
+                "command": argv(oracle_command), "timeoutSec": 10, "network": "offline",
+                "modelState": "unloaded"
+            },
+            "gate": { "checks": checks }
+        }))
+        .unwrap()
+    }
+
+    fn measure_checks(checks: serde_json::Value) -> (Outcome, PathBuf) {
+        let work = work_dir();
+        let outcome = measure(&spec_with_checks(ORACLE, checks), &work, &BlobStore::new(work.join("blobs"))).unwrap();
+        (outcome, work)
+    }
+
+    #[test]
+    fn split_gate_passes_when_every_check_passes() {
+        let checks = serde_json::json!([
+            { "name": "marker", "command": ["cmd", "/D", "/Q", "/C", "gate-pass.cmd"], "timeoutSec": 10 },
+            { "name": "regress", "command": ["cmd", "/D", "/Q", "/C", "gate-pass.cmd"], "timeoutSec": 10 }]);
+        let (outcome, work) = measure_checks(checks);
+        let Outcome::Measured(measurement) = outcome else {
+            panic!("expected a measurement");
+        };
+        fs::remove_dir_all(&work).unwrap();
+        assert_eq!(measurement.result.gate.status, GateStatus::Pass);
+        assert_eq!(measurement.result.gate.failures, Vec::<String>::new());
+        let checks = measurement.result.gate.checks.unwrap();
+        assert_eq!(checks.len(), 2);
+        assert!(checks.iter().all(|check| check.status == GateStatus::Pass));
+    }
+
+    #[test]
+    fn split_gate_fails_with_the_failing_check_named() {
+        let checks = serde_json::json!([
+            { "name": "marker", "command": ["cmd", "/D", "/Q", "/C", "gate-pass.cmd"], "timeoutSec": 10 },
+            { "name": "regress", "command": ["cmd", "/D", "/Q", "/C", "gate-fail.cmd"], "timeoutSec": 10 }]);
+        let (outcome, work) = measure_checks(checks);
+        let Outcome::Measured(measurement) = outcome else {
+            panic!("expected a measurement");
+        };
+        fs::remove_dir_all(&work).unwrap();
+        assert_eq!(measurement.result.gate.status, GateStatus::Fail);
+        assert_eq!(measurement.result.gate.failures, ["regress: always fails"]);
+        let checks = measurement.result.gate.checks.unwrap();
+        assert_eq!(checks[0].name, "marker");
+        assert_eq!(checks[1].status, GateStatus::Fail);
     }
 
     #[test]

@@ -30,7 +30,12 @@ pub struct OracleSpec {    pub command: Vec<String>,     pub timeout_sec: u64,  
     pub model_state: ModelStateDefault, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GateSpec { pub command: Vec<String>,     pub timeout_sec: u64,     #[serde(default)]
+pub struct GateSpec { #[serde(default)] pub command: Vec<String>,     #[serde(default)] pub timeout_sec: u64,     #[serde(default)]
+    pub env: BTreeMap<String, String>,     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<GateCheckSpec>, }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GateCheckSpec { pub name: String,     pub command: Vec<String>,     pub timeout_sec: u64,     #[serde(default)]
     pub env: BTreeMap<String, String>, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -77,8 +82,17 @@ impl Spec {    pub fn load(path: &Path) -> harness_core::Result<(Self, String)> 
             return Err(Schema("objective.maxRelativeSpread must be in (0, 1)".into())); }
         if self.oracle.command.is_empty() { return Err(Schema("oracle.command is empty".into())); }
         if self.oracle.timeout_sec == 0 { return Err(Schema("oracle.timeoutSec must be positive".into())); }
-        if self.gate.command.is_empty() { return Err(Schema("gate.command is empty".into())); }
-        if self.gate.timeout_sec == 0 { return Err(Schema("gate.timeoutSec must be positive".into())); }
+        if self.gate.checks.is_empty() {
+            if self.gate.command.is_empty() { return Err(Schema("gate.command is empty".into())); }
+            if self.gate.timeout_sec == 0 { return Err(Schema("gate.timeoutSec must be positive".into())); }
+        } else {
+            let mut seen: Vec<&str> = Vec::new();
+            for check in &self.gate.checks {
+                if check.name.trim().is_empty() { return Err(Schema("gate.checks[].name is empty".into())); }
+                if check.command.is_empty() { return Err(Schema(format!("gate check {} has no command", check.name))); }
+                if check.timeout_sec == 0 { return Err(Schema(format!("gate check {} needs a positive timeoutSec", check.name))); }
+                if seen.contains(&check.name.as_str()) { return Err(Schema(format!("gate check {} is duplicated", check.name))); }
+                seen.push(&check.name); } }
         if self.proposer.as_ref().is_some_and(|proposer| proposer.hang_sec == Some(0)) {
             return Err(Schema("proposer.hangSec must be positive".into())); }
         for path in &self.generation.scope.current { if !self.generation.scope.universe.contains(path) {

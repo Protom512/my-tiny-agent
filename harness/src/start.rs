@@ -114,7 +114,9 @@ fn load_agent(agent_path: Option<&Path>) -> Result<ProposerSpec> { let agent_pat
     serde_json::from_slice(&bytes)
         .map_err(|error| Error::Runner(format!("{} is not a proposer JSON: {error}", agent_path.display()))) }
 fn prove(spec: &mut Spec, subject: &Path, head: &str, out: &Path) -> std::result::Result<Verification, String> {
-    for env in [&mut spec.oracle.env, &mut spec.gate.env] { env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into()); }
+    for env in [&mut spec.oracle.env, &mut spec.gate.env]
+        .into_iter()
+        .chain(spec.gate.checks.iter_mut().map(|check| &mut check.env)) { env.insert("PYTHONDONTWRITEBYTECODE".into(), "1".into()); }
     if spec.generation.base_commit != head { return Err(format!(
             "spec.json is drafted for commit {} but the subject is at {} (baseCommit)",
             spec.generation.base_commit, head )); }
@@ -122,6 +124,10 @@ fn prove(spec: &mut Spec, subject: &Path, head: &str, out: &Path) -> std::result
         if let Some(script) = stray_script(command, out) { return Err(format!(
                 "the {label} command runs {} from outside the output directory {}",
                 script.display(),                 out.display() )); } }
+    for check in &spec.gate.checks {
+        if let Some(script) = stray_script(&check.command, out) { return Err(format!(
+                "the gate check {} runs {} from outside the output directory {}",
+                check.name,                 script.display(),                 out.display() )); } }
     let task = std::fs::read_to_string(out.join("task.md"))
         .map_err(|error| format!("cannot read the drafted task.md: {error}"))?;
     let task = task.to_lowercase();

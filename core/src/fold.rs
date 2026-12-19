@@ -194,7 +194,7 @@ mod tests {
                         unit: Some("ms".into()),
                         direction: crate::result::Direction::Lower,
                     }],
-                    gate: GateResult { status: GateStatus::Pass, failures: vec![] },
+                    gate: GateResult { status: GateStatus::Pass, failures: vec![], checks: None },
                     baseline_epoch: 0,
                     failed_checks: Vec::new(),
                 }),

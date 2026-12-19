@@ -82,7 +82,7 @@ mod tests {
     #[test]
     fn keep_requires_min_effect() {
         let baseline = stats(&[100.0; 5]);
-        let gate = GateResult { status: GateStatus::Pass, failures: vec![] };
+        let gate = GateResult { status: GateStatus::Pass, failures: vec![], checks: None };
         assert_eq!(
             decide(baseline, 98.0, Direction::Lower, &gate, Judgment::default()),
             Verdict::RejectMetric
@@ -93,7 +93,7 @@ mod tests {
     #[test]
     fn reaching_the_target_is_kept_whatever_the_min_effect() {
         let baseline = stats(&[100.0; 1]);
-        let gate = GateResult { status: GateStatus::Pass, failures: vec![] };
+        let gate = GateResult { status: GateStatus::Pass, failures: vec![], checks: None };
         let judgment = Judgment { target: Some(98.0), ..Judgment::default() };
         assert_eq!(decide(baseline, 98.0, Direction::Lower, &gate, judgment), Verdict::Keep);
         let judgment = Judgment { target: Some(97.5), ..Judgment::default() };
@@ -103,14 +103,14 @@ mod tests {
     #[test]
     fn gate_failure_wins_over_improvement() {
         let baseline = stats(&[100.0; 5]);
-        let gate = GateResult { status: GateStatus::Fail, failures: vec!["golden".into()] };
+        let gate = GateResult { status: GateStatus::Fail, failures: vec!["golden".into()], checks: None };
         assert_eq!(decide(baseline, 10.0, Direction::Lower, &gate, Judgment::default()), Verdict::RejectGate);
     }
 
     #[test]
     fn higher_direction_inverts_the_delta() {
         let baseline = stats(&[100.0; 5]);
-        let gate = GateResult { status: GateStatus::Pass, failures: vec![] };
+        let gate = GateResult { status: GateStatus::Pass, failures: vec![], checks: None };
         assert_eq!(decide(baseline, 103.0, Direction::Higher, &gate, Judgment::default()), Verdict::Keep);
         assert_eq!(
             decide(baseline, 97.0, Direction::Higher, &gate, Judgment::default()),

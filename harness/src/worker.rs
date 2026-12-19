@@ -208,6 +208,7 @@ mod tests {
             gate: (!failures.is_empty()).then(|| GateResult {
                 status: GateStatus::Fail,
                 failures: failures.iter().map(|failure| failure.to_string()).collect(),
+                checks: None,
             }),
             baseline_epoch: Some(1),
             seq,

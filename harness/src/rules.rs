@@ -139,9 +139,9 @@ mod tests {
                                 direction: Direction::Lower,
                             }],
                             gate: if matches!(verdict, Verdict::Revise | Verdict::RejectGate) {
-                                GateResult { status: GateStatus::Fail, failures: vec!["broken".into()] }
+                                GateResult { status: GateStatus::Fail, failures: vec!["broken".into()], checks: None }
                             } else {
-                                GateResult { status: GateStatus::Pass, failures: vec![] }
+                                GateResult { status: GateStatus::Pass, failures: vec![], checks: None }
                             },
                             baseline_epoch: 0,
                             failed_checks: vec![],
