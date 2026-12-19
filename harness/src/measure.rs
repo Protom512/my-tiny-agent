@@ -34,22 +34,20 @@ pub fn baseline(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<BaselineO
 #[serde(rename_all = "camelCase")]
 struct GateFile { schema_version: u32,     gate: GateResult, }
 fn result_file(work: &Path) -> PathBuf { work.join(".git").join("tiny-agent-result.json") }
-pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
-    let collected = match collect(spec, work, blobs)? { CollectOutcome::Done(collected) => collected,
-        CollectOutcome::Crash { reason, evidence } => return Ok(Outcome::Crash { reason, evidence }),
-        CollectOutcome::Invalid { reason, evidence } => { return Ok(Outcome::Invalid { reason, evidence }); } };
-    let Collected { metrics, mad: _, range: _, mut evidence, oracle_result } = collected;
+pub enum GateOutcome { Pass(GateResult, Evidence), Crash { reason: String, evidence: Evidence }, Invalid { reason: String, evidence: Evidence }, }
+pub fn gate_outcome(spec: &Spec, work: &Path, blobs: &BlobStore, oracle_result: Option<&[u8]>) -> Result<GateOutcome> {
+    let mut evidence = Evidence::default();
     let gate = if spec.gate.checks.is_empty() {
-        let gate_entry = oracle::run_entry(             &spec.gate.command,             &spec.gate.env,
+        let entry = oracle::run_entry(             &spec.gate.command,             &spec.gate.env,
             spec.oracle.network,             spec.gate.timeout_sec,             work,             &result_file(work),
-            oracle_result.as_deref(),         )?;
-        let gate_run = gate_entry.run;
-        evidence.gate_stdout = blobs.put(&gate_run.stdout)?;
-        evidence.gate_stderr = blobs.put(&gate_run.stderr)?;
-        if let Some(reason) = execution_failure(&gate_run, "gate", spec.gate.timeout_sec) {
-            return Ok(Outcome::Crash { reason, evidence }); }
-        match gate_result(gate_entry.result.as_deref()) {
-            Ok(gate) => gate,             Err(reason) => return Ok(Outcome::Invalid { reason, evidence }),         }
+            oracle_result,         )?;
+        let run = entry.run;
+        evidence.gate_stdout = blobs.put(&run.stdout)?;
+        evidence.gate_stderr = blobs.put(&run.stderr)?;
+        if let Some(reason) = execution_failure(&run, "gate", spec.gate.timeout_sec) {
+            return Ok(GateOutcome::Crash { reason, evidence }); }
+        match gate_result(entry.result.as_deref()) {
+            Ok(gate) => gate,             Err(reason) => return Ok(GateOutcome::Invalid { reason, evidence }),         }
     } else {
         let mut all_stdout = String::new();
         let mut all_stderr = String::new();
@@ -58,7 +56,7 @@ pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
         for check in &spec.gate.checks {
             let entry = oracle::run_entry(                 &check.command,                 &check.env,
                 spec.oracle.network,                 check.timeout_sec,                 work,                 &result_file(work),
-                oracle_result.as_deref(),             )?;
+                oracle_result,             )?;
             let run = entry.run;
             all_stdout.push_str(&format!("=== {} ===\n", check.name));
             all_stdout.push_str(&String::from_utf8_lossy(&run.stdout));
@@ -67,16 +65,35 @@ pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
             all_stderr.push_str(&String::from_utf8_lossy(&run.stderr));
             all_stderr.push('\n');
             if let Some(reason) = execution_failure(&run, &format!("gate check {}", check.name), check.timeout_sec) {
-                return Ok(Outcome::Crash { reason, evidence }); }
+                return Ok(GateOutcome::Crash { reason, evidence }); }
             let result = match gate_result(entry.result.as_deref()) {
                 Ok(result) => result,                 Err(reason) => {
-                    return Ok(Outcome::Invalid { reason: format!("{}: {reason}", check.name), evidence });                 }             };
+                    return Ok(GateOutcome::Invalid { reason: format!("{}: {reason}", check.name), evidence });                 }             };
             for failure in &result.failures { failures.push(format!("{}: {failure}", check.name)); }
             checks.push(GateCheckResult { name: check.name.clone(), status: result.status, failures: result.failures.clone() }); }
         evidence.gate_stdout = blobs.put(all_stdout.as_bytes())?;
         evidence.gate_stderr = blobs.put(all_stderr.as_bytes())?;
         let status = if checks.iter().all(|check| check.status == GateStatus::Pass) { GateStatus::Pass } else { GateStatus::Fail };
         GateResult { status, failures, checks: Some(checks) }     };
+    Ok(GateOutcome::Pass(gate, evidence)) }
+pub fn measure(spec: &Spec, work: &Path, blobs: &BlobStore) -> Result<Outcome> {
+    let collected = match collect(spec, work, blobs)? { CollectOutcome::Done(collected) => collected,
+        CollectOutcome::Crash { reason, evidence } => return Ok(Outcome::Crash { reason, evidence }),
+        CollectOutcome::Invalid { reason, evidence } => { return Ok(Outcome::Invalid { reason, evidence }); } };
+    let Collected { metrics, mad: _, range: _, mut evidence, oracle_result } = collected;
+    let gate = match gate_outcome(spec, work, blobs, oracle_result.as_deref())? {
+        GateOutcome::Pass(gate, gate_evidence) => {
+            evidence.gate_stdout = gate_evidence.gate_stdout;
+            evidence.gate_stderr = gate_evidence.gate_stderr;
+            gate         }
+        GateOutcome::Crash { reason, evidence: gate_evidence } => {
+            evidence.gate_stdout = gate_evidence.gate_stdout;
+            evidence.gate_stderr = gate_evidence.gate_stderr;
+            return Ok(Outcome::Crash { reason, evidence });         }
+        GateOutcome::Invalid { reason, evidence: gate_evidence } => {
+            evidence.gate_stdout = gate_evidence.gate_stdout;
+            evidence.gate_stderr = gate_evidence.gate_stderr;
+            return Ok(Outcome::Invalid { reason, evidence });         }     };
     Ok(Outcome::Measured(Measurement { result: OracleResult {
             schema_version: SCHEMA_VERSION,             metrics,             gate,
             timing: Timing { wall_ms: Some(evidence.duration_ms) },             artifacts: Vec::new(),

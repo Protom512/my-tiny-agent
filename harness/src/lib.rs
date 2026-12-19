@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod discriminate;
 pub mod git;
 pub mod interrupt;
 pub mod job;

@@ -299,6 +299,7 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
         { return Err(ProposeError::Refused(message)); }
         let subject = crate::worker::subject_from_file(&subject_file)
             .unwrap_or_else(|| crate::worker::commit_subject(&run.stdout, &candidate));
+        crate::rules::check_subject(&subject).map_err(|error| ProposeError::Refused(error.to_string()))?;
         let commit = git::commit_all_as(&work, &subject)?
             .ok_or_else(|| ProposeError::Refused("worker left no changes".into()))?;
         let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false, true)?;
@@ -556,6 +557,13 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
             let verdict = match verdict { Verdict::RejectGate
                     if state.revision_depth(&candidate) < generation.budget.revision_cap as usize => { Verdict::Revise }
                 other => other,             };
+            let verdict = if verdict == Verdict::Keep && !spec.discrimination.is_disabled() {
+                let proved_at = std::time::Instant::now();
+                let report = crate::discriminate::prove(spec, &lab.work(), &lab.blobs(), &link.base)?;
+                charge(lab, state, proved_at.elapsed().as_secs_f64())?;
+                narrate(format!("discrimination {candidate} {}", report.summary()));
+                if report.undiscriminated() { Verdict::Undiscriminated } else { verdict }
+            } else { verdict };
             let failed_checks = parse_failed_checks(&lab.blobs(), &measured.evidence);
             charge(lab, state, measured_seconds)?;
             lab.append(                 state,                 Event::with_generation(

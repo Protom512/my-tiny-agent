@@ -10,6 +10,8 @@ pub struct Spec { pub schema_version: u32,     pub generation: GenerationSpec,  
     pub oracle: OracleSpec,     pub gate: GateSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acceptance: Option<AcceptanceSpec>,
+    #[serde(default, skip_serializing_if = "DiscriminationSpec::is_disabled")]
+    pub discrimination: DiscriminationSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposer: Option<ProposerSpec>, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +30,16 @@ pub struct OracleSpec {    pub command: Vec<String>,     pub timeout_sec: u64,  
     pub env: BTreeMap<String, String>,     #[serde(default)]
     pub network: Network,     #[serde(default)]
     pub model_state: ModelStateDefault, }
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscriminationSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_discrimination_max_files")]
+    pub max_files: u32,
+}
+impl DiscriminationSpec { pub fn is_disabled(&self) -> bool { !self.enabled } }
+fn default_discrimination_max_files() -> u32 { 6 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GateSpec { #[serde(default)] pub command: Vec<String>,     #[serde(default)] pub timeout_sec: u64,     #[serde(default)]

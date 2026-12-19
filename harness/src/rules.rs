@@ -1,6 +1,7 @@
 use crate::spec::ObjectiveSpec;
 use harness_core::result::Direction;
 use harness_core::state::{CandidateStatus, CloseReason, Generation, State};
+use harness_core::{Error, Result};
 use time::OffsetDateTime;
 #[cfg(test)]
 use time::format_description::well_known::Rfc3339;
@@ -51,6 +52,18 @@ pub fn loop_stop(     state: &State,     runs: usize,     run_limit: Option<usiz
 pub fn keep_awaits_promotion(state: &State, generation: &str) -> bool {
     state.frontier.as_deref().and_then(|id| state.candidates.get(id)).is_some_and(|candidate| {
         candidate.generation == generation && candidate.status == CandidateStatus::Keep }) }
+pub fn check_subject(subject: &str) -> Result<()> {
+    let subject = subject.trim();
+    let lowered = subject.to_lowercase();
+    const BANNED: [&str; 6] = ["通りました", "通過しました", "パスしました", "checks passed", "all passed", "all green"];
+    if BANNED.iter().any(|needle| lowered.contains(needle)) { return Err(Error::Runner(format!(
+        "commit subject reports the verdict ({subject:?}); say what changed instead"))); }
+    let chars: Vec<char> = subject.chars().collect();
+    if chars.windows(3).any(|window| matches!(window,
+            [a, slash, c] if a.is_ascii_digit() && (*slash == '/' || *slash == '／') && c.is_ascii_digit() )) {
+        return Err(Error::Runner(format!(
+            "commit subject reports a score ({subject:?}); say what changed instead"))); }
+    Ok(()) }
 #[cfg(test)]
 mod tests {
     use super::*;
