@@ -26,6 +26,11 @@ impl Hunk {
     fn is_test(&self) -> bool { self.body.iter().skip(1).any(|line| {
         (line.starts_with('+') || line.starts_with('-'))
             && TEST_MARKERS.iter().any(|marker| line.contains(marker)) }) }
+    fn is_inert(&self) -> bool { self.body.iter().skip(1).all(|line| {
+        let Some(rest) = line.strip_prefix('+').or_else(|| line.strip_prefix('-'))
+            else { return true };
+        let stripped = rest.trim();
+        stripped.is_empty() || stripped.starts_with("//") || stripped.starts_with("/*") }) }
 }
 struct FilePatch { path: String, header: Vec<String>, hunks: Vec<Hunk>, binary: bool, deletion: bool }
 impl FilePatch {
@@ -60,8 +65,9 @@ pub fn prove(spec: &Spec, work: &Path, blobs: &BlobStore, base: &str) -> Result<
     let mut targets: Vec<&FilePatch> = patches.iter()
         .filter(|file| !file.binary && file.impl_hunks() > 0).collect();
     targets.sort_by(|left, right| left.path.cmp(&right.path));
-    if targets.is_empty() { return Err(Error::Runner(
-        "the candidate changes no implementation lines; the gate has nothing to discriminate".into())); }
+    if targets.iter().all(|file| file.hunks.iter().filter(|hunk| !hunk.is_test()).all(|hunk| hunk.is_inert())) {
+        return Err(Error::Runner(
+            "the candidate only moves comments or blank lines; no behavior can change".into())); }
     let mut report = Report::default();
     let budget = spec.discrimination.max_files as usize;
     let mut survivors = false;
@@ -151,6 +157,27 @@ diff --git a/src/a.rs b/src/a.rs
 ";
         let files = parse(diff);
         assert_eq!(files[0].impl_hunks(), 0); }
+    #[test]
+    fn comment_only_candidates_are_inert() {
+        let diff = "\
+diff --git a/src/m.rs b/src/m.rs
+--- a/src/m.rs
++++ b/src/m.rs
+@@ -450,3 +450,1 @@
+-    // 約 2 s 動く child を測る。
+-    // 高負荷時に失敗することがあるため retry する。
+";
+        let files = parse(diff);
+        let inert = files[0].hunks.iter().all(|hunk| hunk.is_inert());
+        assert!(inert);
+        let behavior = "\
+diff --git a/src/m.rs b/src/m.rs
+--- a/src/m.rs
++++ b/src/m.rs
+@@ -450,2 +450,3 @@
++    let retry = 5;
+";
+        assert!(!parse(behavior)[0].hunks.iter().all(|hunk| hunk.is_inert())); }
     #[test]
     fn summary_reports_gate_survival() {
         let report = Report { files: vec![FileVerdict { path: "src/gate.rs".into(), outcome: FileOutcome::Undiscriminated }], gate_runs: 1 };
