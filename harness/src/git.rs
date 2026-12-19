@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Command;
 use harness_core::{Error, Result};
 pub fn run(repo: &Path, args: &[&str]) -> Result<String> { run_env(repo, &[], args) }
-fn run_env(repo: &Path, envs: &[(&str, &str)], args: &[&str]) -> Result<String> { let output = Command::new("git") .arg("-C")
+fn run_env(repo: &Path, envs: &[(&str, &str)], args: &[&str]) -> Result<String> { let output = crate::job::silent(&mut Command::new("git")) .arg("-C")
         .arg(repo) .envs(envs.iter().copied()) .args(args) .output() .map_err(|error| Error::Runner(format!("git {}: {error}", args.join(" "))))?;
     if !output.status.success() { let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(Error::Runner(format!( "git {} failed ({}): {}", args.join(" "),
@@ -20,7 +20,7 @@ pub fn require_repo_root(subject: &Path) -> Result<()> {
     if !same { return Err(Error::Runner(format!(
         "{} is not the root of a git repository", subject.display() ))); }
     Ok(()) }
-pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> { let output = Command::new("git")
+pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool> { let output = crate::job::silent(&mut Command::new("git"))
         .arg("-C") .arg(repo) .args(["merge-base", "--is-ancestor", ancestor, descendant]) .output()?;
     match output.status.code() {
         Some(0) => Ok(true),         Some(1) => Ok(false),         _ => Err(Error::Runner(format!(
@@ -30,7 +30,7 @@ pub fn clone_at(subject: &Path, work: &Path, commit: &str) -> Result<()> { if wo
         return Err(Error::Runner(format!("work tree already exists: {}", work.display()))); }
     let parent = work.parent().ok_or_else(|| Error::Runner("work tree has no parent".into()))?;
     std::fs::create_dir_all(parent)?;
-    let output = Command::new("git").args(["clone", "--no-hardlinks", "--quiet"]).arg(subject).arg(work).output()?;
+    let output = crate::job::silent(&mut Command::new("git").args(["clone", "--no-hardlinks", "--quiet"])).arg(subject).arg(work).output()?;
     if !output.status.success() { return Err(Error::Runner(format!( "git clone failed: {}",
             String::from_utf8_lossy(&output.stderr).trim() ))); }
     run(work, &["checkout", "--quiet", "--detach", commit])?;
@@ -45,7 +45,7 @@ fn commit_all_with(work: &Path, message: &str, identity: &[(&str, &str)]) -> Res
     if is_clean(work)? { return Ok(None); }
     let _ = run(work, &["read-tree", "HEAD"]);
     run(work, &["add", "--all"])?;
-    let output = Command::new("git") .arg("-C") .arg(work) .envs(identity.iter().copied())
+    let output = crate::job::silent(&mut Command::new("git")) .arg("-C") .arg(work) .envs(identity.iter().copied())
         .args(["commit", "--quiet", "--no-verify", "-m", message]) .output()
         .map_err(|error| Error::Runner(format!("git commit: {error}")))?;
     if !output.status.success() { return Err(Error::Runner(format!( "git commit failed ({}): {}",

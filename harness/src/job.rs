@@ -17,6 +17,12 @@ pub struct Limits { pub process_memory_bytes: usize,     pub job_memory_bytes: u
 impl Default for Limits { fn default() -> Self { let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8); Self { process_memory_bytes: 2 * 1024 * 1024 * 1024,
             job_memory_bytes: 4 * 1024 * 1024 * 1024,             active_processes: (cpus * 4).clamp(32, 256) as u32, cpu_seconds: 0,         } } }
 pub struct Job { handle: isize, }
+/// job を経由しない直接 spawn（git や icacls など）でも窓を出さない。
+pub fn silent(command: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
 impl Job { pub fn create(limits: Limits) -> std::io::Result<Self> {
         let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
         if handle.is_null() { return Err(std::io::Error::last_os_error()); }

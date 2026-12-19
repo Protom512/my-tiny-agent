@@ -264,7 +264,7 @@ fn grant_acls(lab_root: &Path, work: &Path) -> Result<()> {
 }
 fn icacls_grant(path: &Path, permission: &str) -> Result<()> {
     let grant = format!("{SANDBOX_USER}:{permission}");
-    let output = std::process::Command::new("icacls")
+    let output = crate::job::silent(&mut std::process::Command::new("icacls"))
         .arg(path)
         .args(["/grant", &grant, "/T", "/C", "/Q"])
         .output() .map_err(|error| {

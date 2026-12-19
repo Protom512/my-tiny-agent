@@ -177,7 +177,7 @@ fn gate_result(     spec: &Spec,     work: &Path,     oracle_result: Option<&[u8
 fn mutant_refused(spec: &Spec, out: &Path, work: &Path) -> std::result::Result<(), String> {    let patch = std::env::current_dir().unwrap_or_default().join(out).join("mutant.patch");
     if !patch.is_file() { return Err(format!("the draft holds no {} for the gate to prove itself on", patch.display()));
     }
-    let applied = Command::new("git") .arg("-C") .arg(work) .arg("apply") .arg("--whitespace=nowarn")
+    let applied = crate::job::silent(&mut Command::new("git")) .arg("-C") .arg(work) .arg("apply") .arg("--whitespace=nowarn")
         .arg(&patch) .output() .map_err(|error| format!("{} could not be applied: {error}", patch.display()))?;
     if !applied.status.success() { let stderr = String::from_utf8_lossy(&applied.stderr).trim().to_string();
         return Err(format!("{} does not apply: {}", patch.display(), stderr)); }
@@ -192,7 +192,7 @@ fn editable_scope(spec: &Spec) -> &[String] { if spec.generation.scope.current.i
         &spec.generation.scope.universe } else { &spec.generation.scope.current } }
 fn inside(path: &Path, root: &Path) -> bool { path.strip_prefix(root).is_ok() }
 fn ignored(subject: &Path, out: &Path) -> bool { let path = out.to_string_lossy().replace('\\', "/");
-    Command::new("git") .arg("-C") .arg(subject) .arg("check-ignore") .arg("--quiet") .arg(format!("{path}/"))
+    crate::job::silent(&mut Command::new("git")) .arg("-C") .arg(subject) .arg("check-ignore") .arg("--quiet") .arg(format!("{path}/"))
         .output() .map(|output| output.status.code() == Some(0)) .unwrap_or(false) }
 fn canon(path: &Path) -> String { path.canonicalize().unwrap_or_else(|_| path.into()).display().to_string() }
 fn prompt(subject: &Path, head: &str, out: &Path, request: &str) -> Result<String> { let mut prompt = format!(
