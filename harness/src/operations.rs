@@ -609,13 +609,22 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
                 .into(),         )); }
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
-    let mut keeps: Vec<(String, u32, String)> = state.candidates.values()
+    let mut keeps: Vec<(String, u32, String, Option<f64>)> = state.candidates.values()
         .filter(|candidate| candidate.status == CandidateStatus::Keep)
         .filter_map(|candidate| state.generations.get(&candidate.generation)
-            .map(|generation| (generation.opened_at.clone(), candidate.seq, candidate.id.clone())))
+            .map(|generation| (generation.opened_at.clone(), candidate.seq, candidate.id.clone(),
+                candidate.metrics.iter().find(|metric| metric.name == spec.objective.metric).map(|metric| metric.value))))
         .collect();
-    keeps.sort();
-    let (.., id) = keeps.pop().ok_or_else(|| Error::Runner("there is no keep candidate to promote".into()))?;
+    if keeps.is_empty() { return Err(Error::Runner("there is no keep candidate to promote".into())); }
+    keeps.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let newest = keeps.last().cloned().unwrap();
+    let id = match spec.objective.direction { harness_core::result::Direction::Lower =>
+            keeps.iter().filter(|keep| keep.3.is_some()).min_by(|a, b|
+                a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal)),
+        harness_core::result::Direction::Higher =>
+            keeps.iter().filter(|keep| keep.3.is_some()).max_by(|a, b|
+                a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal)), }
+        .map(|keep| keep.2.clone()).unwrap_or(newest.2);
     let candidate = state.candidates.get(&id)
         .ok_or_else(|| Error::State(format!("unknown candidate {id}")))?.clone();
     let generation = state.generations.get(&candidate.generation)
