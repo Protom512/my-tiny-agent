@@ -28,8 +28,10 @@ harness run D:\Documents\git-repo\my-tiny-agent\.harness\labs\lab-appfix2
    ```
    理由: control/appfix2/task.md には**すでに「件名にスコア禁止」の規則を追記済み**だが、現行世代は start 時の凍結コピーで動いているため古い契約のまま。作り直せば新しい契約で worker が動く。
 
-## 現在の状態(2026-12-20 14:51 時点)
+## 現在の状態(2026-12-20 23:20 時点)
+- **監視はハーネス本体に移行済み**: `harness status` が全 lab の生死+死因を一覧(--json で配列)。start の死は lab の start-failed.json に記録され、start 成功で消える。status.py は廃止・削除済み。
 - **lab-appfix2**(録画の頑健性3問題): base 9830e10(appfix-subject, branch appfix/lab2)。12チェック契約 = appfix1 回帰7 + 新規3(ディスク残量2GiB事前キャンセル / early EOF を失敗記録 / delete 失敗時に行保護) + ガード2。gate は base 通過・mutant 拒否済み。worker は実装はできているが commit subject に「12/12」と書いて拒否され続けている状態。
+- **3 lab の死因対処中**: lab-docker1(SAP ASE oracle, CRLF 問題は my-docker-env d741f61 で修復、oracle 再検証中)/ lab-epgsui2(EPGStation クライアント, task.md 契約修正済み、oracle 再検証中)/ lab-ase1(起草タイムアウト、再起草待ち)。いずれも warden ループで管理。
 - **appfix-subject**: worktree は branch `appfix/lab2`(9830e10)。私の直接修正は branch `appfix/base`(d37d20a)に退避。master は f6ecf7e。
 - **my-tiny-agent master**: b8a416c の上に worker が 0a29552(retro)/ 2d6d563(TUI)を着地。テスト全緑(99+19)。issue #3/#4 完了、**#5(観点別レビュー)未着手**。
 - **構造課題(harness 改善候補)**: archive が cargo の target/ を丸ごと保存して .harness が 38.6 GB になった。本日 51 個の archive/*/code/target と tmp の実験 debris を消して **4.5 GB** に。→ 再発防止の issue: archive は target/node_modules を除外 + 古い閉じた lab を刈る prune コマンド。これも harness 自身を subject にする lab でやる。
