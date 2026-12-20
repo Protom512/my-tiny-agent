@@ -8,6 +8,7 @@ pub mod measure;
 pub mod operations;
 pub mod oracle;
 pub mod report;
+pub mod retro;
 pub mod rules;
 pub mod sandbox;
 pub mod spec;

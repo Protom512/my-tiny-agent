@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 use harness_core::event::{ BaselineMeasured, BudgetSpent, CandidateMeasured, CandidateProposed, CandidateVerdict, Event, EventBody,
-    GenerationClosed, GenerationOpened, ProposalRefused, };
+    GenerationClosed, GenerationOpened, ProposalRefused, RetroFailed, };
 use harness_core::blob::BlobStore;
 use harness_core::hash;
 use harness_core::judge::{self, BaselineStats, Judgment};
@@ -693,6 +693,10 @@ fn close_if_stopped(lab: &Lab, state: &mut State, objective: &ObjectiveSpec) -> 
 fn close(lab: &Lab, state: &mut State, generation: &str, reason: CloseReason) -> Result<PathBuf> {
     lab.append(         state,         Event::with_generation(             Some(generation.to_string()),
             EventBody::GenerationClosed(GenerationClosed { reason }),         )?,     )?;
+    if let Err(error) = crate::retro::run(lab.root(), Some(generation)) {
+        let body = EventBody::RetroFailed(RetroFailed { reason: error.to_string() });
+        if let Ok(event) = Event::with_generation(Some(generation.to_string()), body) {
+            let _ = lab.append(state, event); } }
     archive(lab, generation) }
 fn archive(lab: &Lab, generation: &str) -> Result<PathBuf> { let archive = lab.archive(generation);
     std::fs::create_dir_all(&archive)?;
@@ -1007,6 +1011,35 @@ mod tests {
         assert!(state.current_generation.is_none());
         assert_eq!(state.generations[&opened.generation].status, GenerationStatus::Closed);
         assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Human));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn close_writes_the_retro_that_a_manual_run_reproduces() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
+
+        let work = Lab::new(&lab).work();
+        fs::write(work.join("result.json"), improved(50.0)).unwrap();
+        let candidate = git::commit_all(&work, "halve ms").unwrap().unwrap();
+        let evaluation = evaluate(&spec_path, &lab, Some(&candidate)).unwrap();
+        assert_eq!(evaluation.verdict, Verdict::Keep);
+        close_generation(&lab).unwrap();
+
+        let retro_path = Lab::new(&lab).root().join("retro.md");
+        let automatic = fs::read(&retro_path).unwrap();
+        let json = crate::retro::run(Lab::new(&lab).root(), None).unwrap();
+        assert_eq!(fs::read(&retro_path).unwrap(), automatic);
+        assert!(String::from_utf8(automatic).unwrap().contains(&json));
+        let report = crate::report::report(&lab).unwrap();
+        let generation = report.generation.unwrap();
+        assert_eq!(generation.retro_failed, None);
+        assert_eq!(generation.close_reason.as_deref(), Some("human"));
         fs::remove_dir_all(root).unwrap();
     }
 

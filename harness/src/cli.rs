@@ -17,6 +17,9 @@ commands a person needs:
         propose candidates until a stop rule applies
   status <lab>
         print the state of the lab as one JSON object
+  retro <lab> [--generation <id>]
+        aggregate the last closed generation into retro.md and print the same JSON;
+        retro.md is also written when a generation closes
 Every lab command takes the lab as its first argument and reads the spec from the lab:
 init, baseline, evaluate, propose, revise, promote, close, measure.
 Hidden commands kept for scripts: sandbox <setup|teardown|status|exec>.
@@ -181,6 +184,13 @@ pub fn close_command(args: &[String]) -> HResult<ExitCode> { let (_parsed, lab) 
     report::write_state(Path::new(&lab))?;
     print_json(&serde_json::json!({ "generation": closed.generation, "reason": closed.reason, "archive": closed.archive,
     }))?;
+    Ok(ExitCode::SUCCESS) }
+pub fn retro_command(args: &[String]) -> HResult<ExitCode> {
+    let (parsed, lab) = lab!(args, "retro", &["--generation"], &["--stdout"]);
+    let lab = match one_positional(&parsed, &lab, "retro") { Ok(lab) => lab, Err(code) => return Ok(code) };
+    lab_of(&lab)?;
+    let json = crate::retro::run(Path::new(&lab), parsed.value("--generation"))?;
+    println!("{json}");
     Ok(ExitCode::SUCCESS) }
 pub fn status_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "status", &["--subject"], &[]);

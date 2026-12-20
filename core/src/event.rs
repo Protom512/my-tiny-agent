@@ -17,7 +17,8 @@ pub struct Event { pub schema_version: u32,     pub event_id: String,     pub at
 pub enum EventBody { GenerationOpened(GenerationOpened),     GenerationClosed(GenerationClosed),
     BaselineMeasured(BaselineMeasured),     CandidateProposed(CandidateProposed),
     CandidateMeasured(CandidateMeasured),     CandidateVerdict(CandidateVerdict),
-    BudgetSpent(BudgetSpent),     ScopeChanged(ScopeChanged),     ProposalRefused(ProposalRefused), }
+    BudgetSpent(BudgetSpent),     ScopeChanged(ScopeChanged),     ProposalRefused(ProposalRefused),
+    RetroFailed(RetroFailed), }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationOpened {
@@ -55,6 +56,9 @@ pub struct ScopeChanged { pub scope: Scope, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProposalRefused { pub reason: String, }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RetroFailed { pub reason: String, }
 impl Event { pub fn new(body: EventBody) -> Result<Self> { Self::with_generation(None, body) }
     pub fn with_generation(generation: Option<String>, body: EventBody) -> Result<Self> { Ok(Self {
             schema_version: EVENT_SCHEMA_VERSION,             event_id: Uuid::new_v4().to_string(),

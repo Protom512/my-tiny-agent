@@ -17,7 +17,7 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
                     budget: payload.budget.clone(),                     scope: payload.scope.clone(),
                     close_reason: None,                     opened_at: event.at.clone(),
                     closed_at: None,                     refusals: 0,                     last_refusal: None,
-                    spent_seconds: 0.0,                 },             );
+                    spent_seconds: 0.0,                     retro_failed: None,                 },             );
             state.frontier = None; }
         EventBody::GenerationClosed(payload) => { let generation = open_generation_mut(state, event)?;
             generation.status = GenerationStatus::Closed;
@@ -94,7 +94,10 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
             generation.scope = payload.scope.clone(); }
         EventBody::ProposalRefused(payload) => { let generation = open_generation_mut(state, event)?;
             generation.refusals += 1;
-            generation.last_refusal = Some(payload.reason.clone()); } }
+            generation.last_refusal = Some(payload.reason.clone()); }
+        EventBody::RetroFailed(payload) => { if let Some(id) = event.generation.as_deref() {
+            if let Some(generation) = state.generations.get_mut(id) {
+                generation.retro_failed = Some(payload.reason.clone()); } } } }
     Ok(()) }
 fn open_generation<'a>(state: &'a State, event: &Event) -> crate::Result<&'a Generation> { let id =
         event.generation.as_deref().ok_or_else(|| crate::Error::State("event has no generation".into()))?;
@@ -254,6 +257,41 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(state.candidates.is_empty());
+    }
+
+    #[test]
+    fn retro_failure_is_recorded_on_its_generation() {
+        let (mut state, _) = open();
+        apply(
+            &mut state,
+            &Event::with_generation(
+                Some("g1".into()),
+                EventBody::RetroFailed(RetroFailed { reason: "io: denied".into() }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.generations["g1"].retro_failed.as_deref(), Some("io: denied"));
+        apply(
+            &mut state,
+            &Event::with_generation(
+                Some("g1".into()),
+                EventBody::GenerationClosed(GenerationClosed { reason: CloseReason::Human }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        apply(
+            &mut state,
+            &Event::with_generation(
+                Some("g1".into()),
+                EventBody::RetroFailed(RetroFailed { reason: "json: bad".into() }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.generations["g1"].retro_failed.as_deref(), Some("json: bad"));
+        assert_eq!(state.current_generation, None);
     }
 
     #[test]

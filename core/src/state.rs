@@ -20,7 +20,9 @@ pub struct Generation { pub id: GenerationId,     pub status: GenerationStatus, 
     pub refusals: u32,     #[serde(default)]
     pub last_refusal: Option<String>,
     #[serde(default)]
-    pub spent_seconds: f64, }
+    pub spent_seconds: f64,
+    #[serde(default)]
+    pub retro_failed: Option<String>, }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GenerationStatus { Open,     Closed, }

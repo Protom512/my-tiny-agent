@@ -11,7 +11,7 @@ pub struct Report {    pub generation: Option<GenerationReport>,
 #[serde(rename_all = "camelCase")]
 pub struct GenerationReport { pub id: String,     pub status: GenerationStatus,     pub class: TransformClass,
     pub base_commit: String,     pub close_reason: Option<String>,     pub refusals: u32,
-    pub last_refusal: Option<String>,    pub frontier: Option<CandidateReport>,     pub budget: BudgetReport, pub candidates: Vec<CandidateReport>,
+    pub last_refusal: Option<String>,    pub retro_failed: Option<String>,    pub frontier: Option<CandidateReport>,     pub budget: BudgetReport, pub candidates: Vec<CandidateReport>,
     pub awaiting_revision: Vec<CandidateReport>,
     pub keep_needs: Option<KeepNeeds>, }
 #[derive(Debug, Serialize)]
@@ -66,7 +66,7 @@ fn generation_report(     state: &harness_core::state::State,     generation: &G
     GenerationReport { id: generation.id.clone(),         status: generation.status,         class: generation.class,
         base_commit: generation.base_commit.clone(),
         close_reason: generation.close_reason.map(crate::worker::word),         refusals: generation.refusals,
-        last_refusal: generation.last_refusal.clone(),         frontier,         budget: BudgetReport {
+        last_refusal: generation.last_refusal.clone(),         retro_failed: generation.retro_failed.clone(),         frontier,         budget: BudgetReport {
             iterations: BudgetLine { counted: true, used: Some(iterations as u64), max: budget.max_iterations as u64 },
             seconds: BudgetLine { counted: true, used: Some(seconds), max: budget.max_seconds },
             revision_cap: budget.revision_cap,
@@ -98,6 +98,7 @@ mod tests {
             closed_at: None,
             refusals: 0,
             last_refusal: None,
+            retro_failed: None,
             spent_seconds: 0.0,
             opened_at: OffsetDateTime::now_utc()
                 .format(&time::format_description::well_known::Rfc3339)
