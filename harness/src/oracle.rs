@@ -26,8 +26,8 @@ pub fn execute(     argv: &[String],     cwd: &Path,     extra_env: &BTreeMap<St
     if network == Network::Offline {
         for name in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
             command.env(name, "http://127.0.0.1:9"); }
-        command.env("NO_PROXY", "");
-        command.env("no_proxy", ""); }
+        command.env("NO_PROXY", "127.0.0.1,localhost");
+        command.env("no_proxy", "127.0.0.1,localhost"); }
     let started = Instant::now();
     let job = Job::create(limits)?;
     let mut child = job.spawn(&mut command)?;
@@ -108,5 +108,14 @@ mod tests {
             execute(&argv, Path::new("."), &BTreeMap::new(), Network::Offline, 1, Limits::default()).unwrap();
         assert!(run.timed_out);
         assert_eq!(run.exit_code, None);
+    }
+
+    #[test]
+    fn offline_keeps_loopback_out_of_the_proxy() {
+        let mut extra = BTreeMap::new();
+        extra.insert("LAB_PROXY_PROBE".into(), "1".into());
+        let argv = vec!["cmd".into(), "/C".into(), "echo %NO_PROXY%".into()];
+        let run = execute(&argv, Path::new("."), &extra, Network::Offline, 10, Limits::default()).unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "127.0.0.1,localhost");
     }
 }

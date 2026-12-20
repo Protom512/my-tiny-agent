@@ -169,6 +169,23 @@ fn check_metric_shape(     spec: &Spec,     metrics: &[Metric],     previous: &B
     if !previous.is_empty() && seen.len() != previous.len() {
         return Err("metric set changed between repetitions".into()); }
     Ok(()) }
+pub fn bytes_tail(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().filter(|line| !line.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(TAIL_LINES);
+    let tail: Vec<String> = lines[start..].iter().map(|line| {
+        let mut shown: String = line.chars().take(TAIL_WIDTH).collect();
+        if line.chars().count() > TAIL_WIDTH { shown.push('…'); }
+        shown }).collect();
+    if tail.is_empty() { "no stderr captured".into() } else { tail.join(" | ") } }
+pub fn crash_tail(blobs: &BlobStore, evidence: &Evidence) -> String {
+    let mut text = String::new();
+    for digest in &evidence.oracle_stderr {
+        if let Ok(bytes) = blobs.get(digest) { text.push_str(&String::from_utf8_lossy(&bytes)); text.push('\n'); } }
+    if let Ok(bytes) = blobs.get(&evidence.gate_stderr) { text.push_str(&String::from_utf8_lossy(&bytes)); }
+    bytes_tail(text.as_bytes()) }
+const TAIL_LINES: usize = 8;
+const TAIL_WIDTH: usize = 300;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -347,4 +364,34 @@ mod tests {
         };
         assert_eq!(reason, "oracle wrote no result file to LAB_RESULT_FILE");
     }
+
+    #[test]
+    fn the_tail_keeps_the_last_lines_and_caps_each_width() {
+        let mut bytes = Vec::new();
+        for i in 0..12 { bytes.extend_from_slice(format!("line {i}\n").as_bytes()); }
+        bytes.extend_from_slice(format!("boom {}\n", "x".repeat(400)).as_bytes());
+        bytes.extend_from_slice(b"\n\n");
+        let tail = bytes_tail(&bytes);
+        assert!(tail.starts_with("line 5 | "), "{tail}");
+        assert!(tail.ends_with('…'), "{tail}");
+        assert!(tail.contains("line 11"), "{tail}");
+        assert_eq!(bytes_tail(b"  \n\t\n"), "no stderr captured");
+        assert_eq!(bytes_tail(b"only"), "only"); }
+
+    #[test]
+    fn the_crash_tail_reads_the_evidence_blobs_back() {
+        let dir = std::env::temp_dir().join(format!("harness-tail-{}", uuid::Uuid::new_v4()));
+        let blobs = BlobStore::new(&dir);
+        let mut evidence = Evidence::default();
+        let mut early = String::new();
+        for i in 0..12 { early.push_str(&format!("early {i}\n")); }
+        evidence.oracle_stderr.push(blobs.put(early.as_bytes()).unwrap());
+        evidence.oracle_stderr.push(blobs.put(b"late boom\nTraceback:\n  boom\n").unwrap());
+        let tail = crash_tail(&blobs, &evidence);
+        assert!(tail.contains("late boom"), "{tail}");
+        assert!(tail.contains("boom"), "{tail}");
+        assert!(!tail.contains("early 0"), "{tail}");
+        let empty = Evidence::default();
+        assert_eq!(crash_tail(&blobs, &empty), "no stderr captured");
+        std::fs::remove_dir_all(&dir).unwrap(); }
 }

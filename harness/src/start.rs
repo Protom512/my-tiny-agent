@@ -154,7 +154,8 @@ fn prove_at(spec: &mut Spec, subject: &Path, head: &str, out: &Path, temp: &Path
         format!("cannot check the subject out at {head} into a temporary directory: {error}") })?;
     let blobs = BlobStore::new(temp.join("blobs"));
     let measured = match measure::baseline(spec, temp, &blobs) { Ok(BaselineOutcome::Measured(measured)) => measured,
-        Ok(BaselineOutcome::Crash { reason, .. }) => return Err(format!("the oracle crashed: {reason}")),
+        Ok(BaselineOutcome::Crash { reason, evidence }) => {
+            return Err(format!("the oracle crashed: {reason}; stderr: {}", measure::crash_tail(&blobs, &evidence))) }
         Ok(BaselineOutcome::Invalid { reason, .. }) => { return Err(format!("the oracle is invalid: {reason}")) }
         Err(error) => return Err(error.to_string()),     };
     let name = &spec.objective.metric;
@@ -175,7 +176,8 @@ fn gate_result(     spec: &Spec,     work: &Path,     oracle_result: Option<&[u8
     let file = work.join(".git").join(GATE_RESULT_FILE);
     let entry = oracle::run_entry(&spec.gate.command, &spec.gate.env, spec.oracle.network, spec.gate.timeout_sec, work, &file, oracle_result)
         .map_err(|error| format!("the gate crashed: {error}"))?;
-    if entry.run.timed_out { return Err(format!("the gate timed out after {}s", spec.gate.timeout_sec)); }
+    if entry.run.timed_out { return Err(format!("the gate timed out after {}s; stderr: {}",
+            spec.gate.timeout_sec, measure::bytes_tail(&entry.run.stderr))); }
     if entry.run.exit_code != Some(0) { return Err(format!( "the gate exited with code {:?}: {}",
             entry.run.exit_code,             String::from_utf8_lossy(&entry.run.stderr).trim() )); }
     let bytes = entry .result .as_deref()
