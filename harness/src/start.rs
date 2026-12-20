@@ -63,8 +63,10 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
         let run = worker::run(&agent, &out, prompt.as_bytes())?;
         if run.timed_out {
             return Err(Error::Runner(format!("the drafting agent timed out after {}s", agent.timeout_sec))); }
+        if let Some(seconds) = run.silent { return Err(Error::Runner(format!(
+            "the drafting agent was silent for {seconds}s and was killed by the hang watchdog"))); }
         if run.exit_code != Some(0) { let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
-            let code = run.exit_code.map_or_else(|| "none".to_string(), |code| code.to_string());
+            let code = run.exit_code.map_or_else(|| "killed without an exit code".to_string(), |code| code.to_string());
             return Err(Error::Runner(format!("the drafting agent exited with code {code}: {stderr}"))); }
         if let Ok(list) = git::changes(&subject) { if !list.is_empty() { return Err(Error::Runner(format!(
                     "the drafting agent edited the subject ({}); it may write only into the output directory",
@@ -167,14 +169,16 @@ fn prove_at(spec: &mut Spec, subject: &Path, head: &str, out: &Path, temp: &Path
     if spread > spec.objective.max_relative_spread { return Err(format!(
             "the oracle is invalid: the relative spread of {name} is {spread:.3}, above the limit {}; the base is not stable",
             spec.objective.max_relative_spread )); }
-    let gate = gate_result(spec, temp, measured.oracle_result.as_deref())?;
+    let mut base_env = spec.gate.env.clone();
+    base_env.insert("LAB_GATE_ON_BASE".to_string(), "1".to_string());
+    let gate = gate_result(spec, temp, measured.oracle_result.as_deref(), &base_env)?;
     if gate.status != GateStatus::Pass {
         return Err(format!("the gate fails on the base: {}", gate.failures.join("; "))); }
     mutant_refused(spec, out, temp)?;
     Ok(Verification { base: metric.value, measured, gate }) }
-fn gate_result(     spec: &Spec,     work: &Path,     oracle_result: Option<&[u8]>, ) -> std::result::Result<GateResult, String> {
+fn gate_result(     spec: &Spec,     work: &Path,     oracle_result: Option<&[u8]>,     env: &std::collections::BTreeMap<String, String>, ) -> std::result::Result<GateResult, String> {
     let file = work.join(".git").join(GATE_RESULT_FILE);
-    let entry = oracle::run_entry(&spec.gate.command, &spec.gate.env, spec.oracle.network, spec.gate.timeout_sec, work, &file, oracle_result)
+    let entry = oracle::run_entry(&spec.gate.command, env, spec.oracle.network, spec.gate.timeout_sec, work, &file, oracle_result)
         .map_err(|error| format!("the gate crashed: {error}"))?;
     if entry.run.timed_out { return Err(format!("the gate timed out after {}s; stderr: {}",
             spec.gate.timeout_sec, measure::bytes_tail(&entry.run.stderr))); }
@@ -192,7 +196,7 @@ fn mutant_refused(spec: &Spec, out: &Path, work: &Path) -> std::result::Result<(
         .arg(&patch) .output() .map_err(|error| format!("{} could not be applied: {error}", patch.display()))?;
     if !applied.status.success() { let stderr = String::from_utf8_lossy(&applied.stderr).trim().to_string();
         return Err(format!("{} does not apply: {}", patch.display(), stderr)); }
-    let gate = gate_result(spec, work, None)?;
+    let gate = gate_result(spec, work, None, &spec.gate.env)?;
     if gate.status != GateStatus::Fail {
         return Err(format!("the gate accepts {}; a gate that passes a mutant proves nothing", patch.display())); }
     Ok(()) }
@@ -215,6 +219,8 @@ fn prompt(subject: &Path, head: &str, out: &Path, request: &str) -> Result<Strin
     prompt.push_str("- spec.json is a lab spec: {\"schemaVersion\": 1, \"generation\": {class, baseCommit, budget, scope}, \"objective\": {metric, direction, reps, minEffect, maxRelativeSpread}, \"oracle\": {command, timeoutSec, env, network}, \"gate\": {command, timeoutSec, env}, \"proposer\": {command, timeoutSec, env}}.\n");
     prompt.push_str("- oracle.py and gate.py run with the candidate checkout as their working directory and without network access, and each writes its result JSON to the file named in LAB_RESULT_FILE: the oracle {\"schemaVersion\": 1, \"metrics\": [{\"name\": \"...\", \"value\": 0.0, \"direction\": \"lower\"}]}, the gate {\"schemaVersion\": 1, \"gate\": {\"status\": \"pass\", \"failures\": []}} and exits 0. \"metrics\" must carry the objective metric; a missing metric, a wrong \"direction\", or a crash is refused by the harness; \"failures\" carry the reasons the working tree was refused.\n");
     prompt.push_str("- mutant.patch is a unified diff of a mutant the gate MUST refuse; the harness applies it with git apply and expects the gate to answer fail.\n");
+    prompt.push_str("- the gate judges committed or working-tree changes only, and ignores untracked test artifacts (blobs/, target/, coverage output): test runs of the oracle must not be counted as changes.\n");
+    prompt.push_str("- the harness runs the gate on the base checkout with no changes before any candidate (env LAB_GATE_ON_BASE=1 marks that run): the gate must pass when nothing is changed. Never fail the gate merely because the diff is empty or no in-scope file changed.\n");
     prompt.push_str("- task.md briefs the worker of the lab; it names the editable scope of the spec (for example: You may edit only: src) and carries the committing rule: Do not commit and do not stage. The harness commits for you.\n\n");
     prompt.push_str("Rules: work only in the output directory; never touch the subject repository.\n\n");
     prompt.push_str("The subject, at the head commit, checked out. Its tracked files:\n");
