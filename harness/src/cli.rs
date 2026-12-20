@@ -22,7 +22,8 @@ commands a person needs:
         retro.md is also written when a generation closes
   tui [labs_parent_dir]
         show the lab table and the selected lab's candidates in the terminal;
-        up/down select a lab, tab toggles candidates/events, r reloads, q quits
+        up/down select a lab, tab toggles candidates/events, r reloads,
+        p promotes the selected lab's pending keep onto the subject, q quits
   prune <labs_parent_dir> [--older-than DAYS] [--dry-run]
         delete the archives of closed generations older than DAYS (default 14) under
         <labs_parent>/.harness/labs; --dry-run only reports what it would delete
@@ -213,7 +214,7 @@ pub fn tui_command(args: &[String]) -> HResult<ExitCode> {
     let parent = match args.first() { Some(dir) => dir.as_str(), None => "." };
     let root = Path::new(parent).join(".harness").join("labs");
     if !root.is_dir() { return Ok(usage_error(&format!("{} holds no .harness/labs to show", root.display()))); }
-    crate::tui::run(&root)?;
+    crate::tui::run(&root, Path::new(parent))?;
     Ok(ExitCode::SUCCESS) }
 pub fn status_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "status", &["--subject"], &[]);

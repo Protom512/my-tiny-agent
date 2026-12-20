@@ -1,10 +1,11 @@
 use std::io::Stdout;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use crate::lab::Lab;
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEventKind};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use harness_core::event::{Event, EventBody};
-use harness_core::state::{Candidate, State};
+use harness_core::state::{Candidate, CandidateStatus, State};
 use harness_core::{Error, Result};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
@@ -24,6 +25,9 @@ pub struct LabView {
     pub candidate_total: usize,
     pub frontier: String,
     pub spent_seconds: f64,
+    pub goal: String,
+    pub target: String,
+    pub pending_keep: Option<String>,
     pub info: Vec<String>,
     pub candidate_lines: Vec<String>,
     pub event_lines: Vec<String>,
@@ -31,35 +35,42 @@ pub struct LabView {
 impl LabView {
     fn unreadable(name: String) -> Self { Self { name, readable: false, state_word: "(unreadable)".into(),
         close_reason: "-".into(), candidate_total: 0, frontier: "-".into(), spent_seconds: 0.0,
+        goal: "-".into(), target: "-".into(), pending_keep: None,
         info: vec!["(unreadable)".into()], candidate_lines: Vec::new(), event_lines: Vec::new() } }
 }
-pub fn run(labs_root: &Path) -> Result<()> {
+pub fn run(labs_root: &Path, subject: &Path) -> Result<()> {
     let mut stdout = std::io::stdout();
     crossterm::terminal::enable_raw_mode()?;
     crossterm::execute!(stdout, EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
-    let outcome = drive(&mut terminal, labs_root);
+    let outcome = drive(&mut terminal, labs_root, subject);
     crossterm::terminal::disable_raw_mode()?;
     crossterm::execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     outcome
 }
-fn drive(terminal: &mut Terminal<CrosstermBackend<Stdout>>, labs_root: &Path) -> Result<()> {
+fn drive(terminal: &mut Terminal<CrosstermBackend<Stdout>>, labs_root: &Path, subject: &Path) -> Result<()> {
     let mut labs = list_labs(labs_root);
     let mut selected = 0usize;
     let mut focus = Focus::Candidates;
+    let mut notice = String::new();
     let mut table_state = TableState::default();
     table_state.select((!labs.is_empty()).then_some(0));
     loop {
-        terminal.draw(|frame| ui(frame, &labs, selected, focus, &mut table_state))?;
+        terminal.draw(|frame| ui(frame, &labs, selected, focus, &notice, &mut table_state))?;
         if !crossterm::event::poll(Duration::from_millis(200))? { continue; }
         if let TermEvent::Key(key) = crossterm::event::read()? {
             if key.kind != KeyEventKind::Press { continue; }
             match key.code {
                 KeyCode::Char('q') => return Ok(()),
-                KeyCode::Char('r') => { labs = list_labs(labs_root);
-                    selected = selected.min(labs.len().saturating_sub(1));
-                    table_state.select((!labs.is_empty()).then_some(selected)); }
+                KeyCode::Char('r') => { labs = list_labs(labs_root); reload(&labs, &mut selected, &mut table_state); }
+                KeyCode::Char('p') => { notice = if let Some(lab) = labs.get(selected) {
+                        match promote_pending(labs_root, subject, &lab.name) {
+                            Ok(commit) => format!("promoted {}", commit.get(..8).unwrap_or(&commit)),
+                            Err(error) => error.to_string(),
+                        }
+                    } else { String::new() };
+                    labs = list_labs(labs_root); reload(&labs, &mut selected, &mut table_state); }
                 KeyCode::Down => { if selected + 1 < labs.len() { selected += 1; table_state.select(Some(selected)); } }
                 KeyCode::Up => { selected = selected.saturating_sub(1); table_state.select(Some(selected)); }
                 KeyCode::Tab => focus = if focus == Focus::Candidates { Focus::Events } else { Focus::Candidates },
@@ -68,8 +79,13 @@ fn drive(terminal: &mut Terminal<CrosstermBackend<Stdout>>, labs_root: &Path) ->
         }
     }
 }
-fn ui(frame: &mut Frame, labs: &[LabView], selected: usize, focus: Focus, table_state: &mut TableState) {
-    let areas = Layout::vertical([Constraint::Percentage(45), Constraint::Min(10)]).split(frame.area());
+fn reload(labs: &[LabView], selected: &mut usize, table_state: &mut TableState) {
+    *selected = (*selected).min(labs.len().saturating_sub(1));
+    table_state.select((!labs.is_empty()).then_some(*selected));
+}
+fn ui(frame: &mut Frame, labs: &[LabView], selected: usize, focus: Focus, notice: &str, table_state: &mut TableState) {
+    let areas = Layout::vertical([Constraint::Percentage(45), Constraint::Length(1), Constraint::Min(10)])
+        .split(frame.area());
     let header = Row::new(["lab", "generation", "close", "candidates", "frontier", "seconds"]).bold();
     let widths = [Constraint::Length(24), Constraint::Length(14), Constraint::Length(12),
         Constraint::Length(11), Constraint::Length(16), Constraint::Length(10)];
@@ -78,12 +94,14 @@ fn ui(frame: &mut Frame, labs: &[LabView], selected: usize, focus: Focus, table_
         Cell::from(lab.close_reason.clone()), Cell::from(lab.candidate_total.to_string()),
         Cell::from(lab.frontier.clone()), Cell::from(format!("{:.1}", lab.spent_seconds))]));
     let table = Table::new(rows, widths).header(header)
-        .block(Block::bordered().title("labs (r: reload, q: quit)"))
+        .block(Block::bordered().title("labs (r: reload, p: promote, q: quit)"))
         .row_highlight_style(Style::new().reversed());
     frame.render_stateful_widget(table, areas[0], table_state);
+    frame.render_widget(Paragraph::new(notice), areas[1]);
     let detail = labs.get(selected).map(|lab| detail(lab, focus)).unwrap_or_else(|| "no labs".into());
-    let title = if focus == Focus::Candidates { "detail (candidates | tab: events)" } else { "detail (events | tab: candidates)" };
-    frame.render_widget(Paragraph::new(detail).block(Block::bordered().title(title)), areas[1]);
+    let title = if focus == Focus::Candidates { "detail (candidates | tab: events | p: promote)" }
+        else { "detail (events | tab: candidates | p: promote)" };
+    frame.render_widget(Paragraph::new(detail).block(Block::bordered().title(title)), areas[2]);
 }
 fn detail(lab: &LabView, focus: Focus) -> String {
     let mut lines = lab.info.clone();
@@ -120,6 +138,9 @@ fn lab_view(path: &Path) -> LabView {
         None => match state_text.generations.iter().next_back() {
             Some((id, generation)) => (id.clone(), generation), None => return LabView::unreadable(name) } };
     let objective = spec_text.objective.metric.clone();
+    let goal = task_goal(path);
+    let target = spec_text.objective.target.map(|value| value.to_string()).unwrap_or_else(|| "-".into());
+    let pending = pending_keep(&state_text).map(|candidate| candidate.id.clone());
     let baseline = generation.baseline_epochs.last().and_then(|epoch| epoch_value(epoch, &objective));
     let frontier_candidate = state_text.frontier.as_ref().and_then(|id| state_text.candidates.get(id));
     let frontier_value = frontier_candidate.and_then(|candidate| candidate_value(candidate, &objective));
@@ -135,6 +156,9 @@ fn lab_view(path: &Path) -> LabView {
         format!("refusals {}", generation.refusals),
     ];
     if let Some(reason) = &generation.last_refusal { info.push(format!("last refusal {reason}")); }
+    info.push(format!("goal {goal}"));
+    info.push(format!("target {target}"));
+    match &pending { Some(id) => info.push(format!("pending keep {id}")), None => info.push("pending keep -".into()) }
     let mut candidates = state_text.candidates_of(&generation_id);
     candidates.reverse();
     let candidate_lines: Vec<String> = candidates.iter().take(10).map(|candidate| {
@@ -146,7 +170,29 @@ fn lab_view(path: &Path) -> LabView {
     LabView { name, readable: true, state_word: crate::worker::word(generation.status),
         close_reason: generation.close_reason.map(crate::worker::word).unwrap_or_else(|| "-".into()),
         candidate_total: candidate_total(&state_text, &generation_id), frontier: frontier_word,
-        spent_seconds: generation.spent_seconds, info, candidate_lines, event_lines }
+        spent_seconds: generation.spent_seconds, goal, target, pending_keep: pending,
+        info, candidate_lines, event_lines }
+}
+fn task_goal(lab_root: &Path) -> String {
+    std::fs::read_to_string(lab_root.join("control").join("task.md"))
+        .ok().and_then(|text| goal_line(&text)).unwrap_or_else(|| "-".into())
+}
+fn goal_line(text: &str) -> Option<String> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+        .map(|line| line.trim_start_matches('#').trim().to_string())
+}
+fn pending_keep(state: &State) -> Option<&Candidate> {
+    let generation = state.current_generation.as_ref()
+        .or_else(|| state.generations.keys().next_back())?;
+    state.candidates_of(generation).into_iter().rev()
+        .find(|candidate| candidate.status == CandidateStatus::Keep)
+}
+pub fn promote_pending(labs_root: &Path, subject: &Path, lab: &str) -> Result<String> {
+    let lab = Lab::new(labs_root.join(lab));
+    if pending_keep(&lab.state()?).is_none() {
+        return Err(Error::Runner(format!(
+            "{} holds no keep awaiting promotion", lab.root().display() ))); }
+    crate::operations::promote(&lab.spec(), lab.root(), subject, true)
 }
 fn candidate_total(state: &State, generation: &str) -> usize {
     state.candidates.values().filter(|candidate| candidate.generation == generation).count() }
@@ -216,10 +262,56 @@ mod tests {
     }
 
     fn write_lab(lab: &Path, events: &[String]) {
+        write_lab_files(lab, SPEC, STATE, events);
+    }
+
+    fn write_lab_files(lab: &Path, spec: &str, state: &str, events: &[String]) {
         fs::create_dir_all(lab).unwrap();
-        fs::write(lab.join("spec.json"), SPEC).unwrap();
-        fs::write(lab.join("state.json"), STATE).unwrap();
+        fs::write(lab.join("spec.json"), spec).unwrap();
+        fs::write(lab.join("state.json"), state).unwrap();
         fs::write(lab.join("events.jsonl"), events.join("\n") + "\n").unwrap();
+    }
+
+    fn write_task(lab: &Path, text: &str) {
+        fs::create_dir_all(lab.join("control")).unwrap();
+        fs::write(lab.join("control").join("task.md"), text).unwrap();
+    }
+
+    fn spec_with_target(target: Option<f64>) -> String {
+        let mut value = serde_json::json!({
+            "schemaVersion": 1,
+            "generation": { "class": "tune", "baseCommit": "abc", "budget": {
+                "maxIterations": 5, "maxSeconds": 60, "maxTokens": 1000, "revisionCap": 2 },
+                "scope": { "universe": ["result.json"], "current": ["result.json"] } },
+            "objective": { "metric": "latency_ms", "direction": "lower", "reps": 3,
+                "minEffect": 0.02, "maxRelativeSpread": 0.1 },
+            "oracle": { "command": ["echo"], "timeoutSec": 30, "network": "offline" },
+            "gate": { "command": ["echo"], "timeoutSec": 30 }
+        });
+        if let Some(target) = target { value["objective"]["target"] = serde_json::json!(target); }
+        value.to_string()
+    }
+
+    fn measured_events(class: &str, verdict: &str) -> Vec<String> {
+        let opened = serde_json::json!({"id":"g1","class":class,"specHash":"s","oracleHash":"o",
+            "gateHash":"g","baseCommit":"abc","budget":{
+            "maxIterations":5,"maxSeconds":60,"maxTokens":1000,"revisionCap":2},
+            "scope":{"universe":[],"current":[]}}).to_string();
+        let baseline = serde_json::json!({"epoch":0,"reps":3,"metrics":[
+            {"name":"latency_ms","value":10.0,"direction":"lower"}],
+            "mad":{"latency_ms":0.5},"modelState":{"kind":"unloaded"}}).to_string();
+        let proposed = serde_json::json!({"id":"c1","commit":"1111111222233334444"}).to_string();
+        let measured = serde_json::json!({"id":"c1","metrics":[
+            {"name":"latency_ms","value":8.0,"direction":"lower"}],
+            "gate":{"status":"pass","failures":[]},"baselineEpoch":0}).to_string();
+        let verdict_json = serde_json::json!({"id":"c1","verdict":verdict}).to_string();
+        vec![
+            event_line_json("generation_opened", &opened),
+            event_line_json("baseline_measured", &baseline),
+            event_line_json("candidate_proposed", &proposed),
+            event_line_json("candidate_measured", &measured),
+            event_line_json("candidate_verdict", &verdict_json),
+        ]
     }
 
     fn fixture_events() -> Vec<String> {
@@ -232,6 +324,95 @@ mod tests {
             event_line_json("candidate_verdict", r#"{"id":"c1","verdict":"keep"}"#),
             event_line_json("proposal_refused", r#"{"reason":"worker was silent"}"#),
         ]
+    }
+
+    #[test]
+    fn tui_shows_the_task_goal() {
+        let root = temp_root();
+        let lab = root.join("alpha");
+        write_lab(&lab, &fixture_events());
+        write_task(&lab, "# Core 6: the harness stops hoarding build artifacts and prunes stale archives\n\n## Why\n\nbuild artifacts pile up\n");
+        let view = lab_view(&lab);
+        assert!(view.readable);
+        assert_eq!(view.goal, "Core 6: the harness stops hoarding build artifacts and prunes stale archives");
+        assert!(view.info.contains(&format!("goal {}", view.goal)));
+
+        let heading = root.join("heading");
+        write_lab(&heading, &fixture_events());
+        write_task(&heading, "### Second level goal\n");
+        assert_eq!(lab_view(&heading).goal, "Second level goal");
+
+        let bare = root.join("bare");
+        write_lab(&bare, &fixture_events());
+        let view = lab_view(&bare);
+        assert!(view.readable);
+        assert_eq!(view.goal, "-");
+
+        let blocked = root.join("blocked");
+        write_lab(&blocked, &fixture_events());
+        fs::create_dir_all(blocked.join("control").join("task.md")).unwrap();
+        let view = lab_view(&blocked);
+        assert!(view.readable);
+        assert_eq!(view.goal, "-");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tui_shows_target_and_pending_keep() {
+        let root = temp_root();
+        let lab = root.join("alpha");
+        write_lab(&lab, &fixture_events());
+        fs::write(lab.join("spec.json"), spec_with_target(Some(5.0))).unwrap();
+        let view = lab_view(&lab);
+        assert_eq!(view.target, "5");
+        assert_eq!(view.pending_keep.as_deref(), Some("c1"));
+        assert!(view.info.contains(&"target 5".to_string()));
+        assert!(view.info.contains(&"pending keep c1".to_string()));
+
+        fs::write(lab.join("spec.json"), spec_with_target(None)).unwrap();
+        let view = lab_view(&lab);
+        assert_eq!(view.target, "-");
+        assert_eq!(view.pending_keep.as_deref(), Some("c1"));
+
+        let mut state: serde_json::Value = serde_json::from_str(STATE).unwrap();
+        state["candidates"]["c3"] = serde_json::json!({
+            "id": "c3", "generation": "g1", "commit": "33333333111122223333", "parent": "c2",
+            "revises": "c2", "status": "keep", "metrics": [
+                { "name": "latency_ms", "value": 6.0, "direction": "lower" }],
+            "gate": { "status": "pass", "failures": [] }, "baselineEpoch": 0, "seq": 3 });
+        state["frontier"] = serde_json::json!("c3");
+        fs::write(lab.join("state.json"), state.to_string()).unwrap();
+        let view = lab_view(&lab);
+        assert_eq!(view.pending_keep.as_deref(), Some("c3"));
+        assert!(view.info.contains(&"pending keep c3".to_string()));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn tui_promote_selection_requires_a_pending_keep() {
+        let root = temp_root();
+        let subject = root.join("subject");
+        fs::create_dir_all(&subject).unwrap();
+        fs::write(subject.join("marker.txt"), "untouched").unwrap();
+
+        let no_keep = root.join("no-keep");
+        write_lab_files(&no_keep, &spec_with_target(None), STATE,
+            &measured_events("tune", "reject_metric"));
+        let error = promote_pending(&root, &subject, "no-keep").unwrap_err().to_string();
+        assert!(error.contains("no keep awaiting promotion"), "{error}");
+        assert_eq!(fs::read_dir(&subject).unwrap().count(), 1);
+
+        let pending = root.join("pending");
+        write_lab_files(&pending, &spec_with_target(None), STATE,
+            &measured_events("optimize", "keep"));
+        let error = promote_pending(&root, &subject, "pending").unwrap_err().to_string();
+        assert!(!error.contains("human approval"), "{error}");
+        assert!(!error.contains("no keep awaiting promotion"), "{error}");
+        assert_eq!(fs::read_to_string(subject.join("marker.txt")).unwrap(), "untouched");
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
