@@ -10,6 +10,7 @@ use crate::git;
 use crate::measure::{self, BaselineMeasurement, BaselineOutcome};
 use crate::operations;
 use crate::oracle;
+use crate::overview;
 use crate::spec::{ProposerSpec, Spec};
 use crate::worker;
 const GATE_RESULT_FILE: &str = "start-gate-result.json";
@@ -26,9 +27,17 @@ pub fn command(args: &[String]) -> Result<ExitCode> {
     let out = match parsed.value("--out") {
         Some(out) => std::path::absolute(out).unwrap_or_else(|_| PathBuf::from(out)),
         None => return Ok(usage_error("harness start needs --out <dir>")), };
+    let outcome = draft(&parsed, &subject, &request_path, &out);
+    match &outcome {
+        Err(error) => overview::record_start_failure(&out, &runner_reason(error)),
+        Ok(_) => overview::clear_start_failure(&out),     }
+    outcome }
+fn runner_reason(error: &Error) -> String {
+    match error { Error::Runner(reason) => reason.clone(), other => other.to_string() } }
+fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: &Path) -> Result<ExitCode> {
     let agent_path = parsed.value("--agent").map(PathBuf::from);
     let approve = parsed.given("--approve");
-    let request = std::fs::read_to_string(&request_path).map_err(|error| { Error::Runner(format!(
+    let request = std::fs::read_to_string(request_path).map_err(|error| { Error::Runner(format!(
             "request file {} is missing (missing.txt, {error})", request_path.display() )) })?;
     let head = match git::head(&subject) { Ok(head) => head,         Err(_) => { return Err(Error::Runner(format!(
                 "the subject {} is no git repository with commits; make an initial commit first", subject.display() )))

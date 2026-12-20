@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use time::OffsetDateTime;
 use crate::measure::{self, Outcome};
 use crate::operations;
+use crate::overview;
 use crate::report;
 use crate::rules::LoopStop;
 use crate::sandbox;
@@ -15,8 +17,11 @@ commands a person needs:
         draft a lab for the request and prove the draft on the subject
   run <lab> [--runs N] [--wait S] [--task <file>]
         propose candidates until a stop rule applies
-  status <lab>
-        print the state of the lab as one JSON object
+  status [<lab>] [--parent <dir>] [--json]
+        with a lab: print the state of the lab as one JSON object;
+        with no lab: list every lab under <parent>/.harness/labs (the current
+        directory by default) as one line per lab, naming the dead ones and why;
+        --json prints the same list as a JSON array
   retro <lab> [--generation <id>]
         aggregate the last closed generation into retro.md and print the same JSON;
         retro.md is also written when a generation closes
@@ -217,8 +222,11 @@ pub fn tui_command(args: &[String]) -> HResult<ExitCode> {
     crate::tui::run(&root, Path::new(parent))?;
     Ok(ExitCode::SUCCESS) }
 pub fn status_command(args: &[String]) -> HResult<ExitCode> {
-    let (parsed, lab) = lab!(args, "status", &["--subject"], &[]);
-    let lab = match one_positional(&parsed, &lab, "status") { Ok(lab) => lab, Err(code) => return Ok(code) };
+    let parsed = match parse_args(args, &["--subject", "--parent"], &["--json"])
+        .map_err(|message| usage_error(&message)) {
+        Ok(parsed) => parsed,         Err(code) => return Ok(code),     };
+    if parsed.positionals.is_empty() { return overview_command(&parsed); }
+    let lab = match one_positional(&parsed, &parsed.positionals[0].clone(), "status") { Ok(lab) => lab, Err(code) => return Ok(code) };
     lab_of(&lab)?;
     let summary = report::report(Path::new(&lab))?;
     let mut value = serde_json::to_value(&summary)?;
@@ -226,6 +234,28 @@ pub fn status_command(args: &[String]) -> HResult<ExitCode> {
         value["landed"] = serde_json::json!(crate::operations::landed(Path::new(&lab), Path::new(subject))?); }
     print_json(&value)?;
     Ok(ExitCode::SUCCESS) }
+fn overview_command(parsed: &Parsed) -> HResult<ExitCode> {
+    let parent = match parsed.value("--parent") {
+        Some(parent) => PathBuf::from(parent),
+        None => std::env::current_dir().map_err(Error::Io)?, };
+    let root = parent.join(".harness").join("labs");
+    if !root.is_dir() { return Ok(usage_error(&format!(
+        "{} holds no .harness/labs to list; pass --parent <dir>", root.display()))); }
+    let rows = overview::list(&root);
+    if parsed.given("--json") { print_json(&serde_json::to_value(&rows)?)?; return Ok(ExitCode::SUCCESS); }
+    let width = rows.iter().map(|row| row.name.len()).max().unwrap_or(4);
+    for row in &rows {
+        println!("{:<width$}  {:<7} {:<11} {}", row.name, row.status,
+            row.last_event_at.as_deref().map(short_time).unwrap_or_else(|| "--".into()), row.detail,
+            width = width); }
+    let open = rows.iter().filter(|row| row.status == "open").count();
+    let dead = rows.iter().filter(|row| row.status == "dead").count();
+    println!("-- {} labs, {open} open, {dead} dead", rows.len());
+    Ok(ExitCode::SUCCESS) }
+fn short_time(iso: &str) -> String {
+    match OffsetDateTime::parse(iso, &time::format_description::well_known::Rfc3339) {
+        Ok(time) => format!("{:02}-{:02} {:02}:{:02}", u8::from(time.month()), time.day(), time.hour(), time.minute()),
+        Err(_) => "--".into(), } }
 pub fn measure_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "measure", &["--work"], &[]);
     let work = match parsed.value("--work") { Some(work) => work.to_string(),
