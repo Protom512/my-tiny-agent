@@ -11,6 +11,8 @@ thiserror = "2"
 uuid = { version = "1", features = ["v4"] }
 time = { version = "0.3", features = ["formatting", "parsing"] }
 blake3 = "1"
+crossterm = "0.29.0"
+ratatui = "0.30.0"
 windows-sys = { version = "0.101.0", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_NetManagement",

@@ -576,7 +576,9 @@ name = "harness"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "crossterm 0.29.0",
  "harness-core",
+ "ratatui",
  "serde",
  "serde_json",
  "thiserror 2.0.18",

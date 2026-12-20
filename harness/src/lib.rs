@@ -13,4 +13,5 @@ pub mod rules;
 pub mod sandbox;
 pub mod spec;
 pub mod start;
+pub mod tui;
 pub mod worker;

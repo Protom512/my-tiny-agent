@@ -20,6 +20,9 @@ commands a person needs:
   retro <lab> [--generation <id>]
         aggregate the last closed generation into retro.md and print the same JSON;
         retro.md is also written when a generation closes
+  tui [labs_parent_dir]
+        show the lab table and the selected lab's candidates in the terminal;
+        up/down select a lab, tab toggles candidates/events, r reloads, q quits
 Every lab command takes the lab as its first argument and reads the spec from the lab:
 init, baseline, evaluate, propose, revise, promote, close, measure.
 Hidden commands kept for scripts: sandbox <setup|teardown|status|exec>.
@@ -191,6 +194,12 @@ pub fn retro_command(args: &[String]) -> HResult<ExitCode> {
     lab_of(&lab)?;
     let json = crate::retro::run(Path::new(&lab), parsed.value("--generation"))?;
     println!("{json}");
+    Ok(ExitCode::SUCCESS) }
+pub fn tui_command(args: &[String]) -> HResult<ExitCode> {
+    let parent = match args.first() { Some(dir) => dir.as_str(), None => "." };
+    let root = Path::new(parent).join(".harness").join("labs");
+    if !root.is_dir() { return Ok(usage_error(&format!("{} holds no .harness/labs to show", root.display()))); }
+    crate::tui::run(&root)?;
     Ok(ExitCode::SUCCESS) }
 pub fn status_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "status", &["--subject"], &[]);

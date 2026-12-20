@@ -21,6 +21,5 @@ fn render(frame: &mut Frame) {
 }
 
 fn render2(frame: &mut Frame) {
-    // frame.render_widget("hello world", frame.area());
     frame.render_widget("hello world2", frame.area());
 }
