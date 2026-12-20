@@ -66,7 +66,7 @@ fn one_positional(parsed: &Parsed, lab: &str, command: &str) -> Result<String, E
 fn lab_of(lab: &str) -> Result<(), Error> {
     if Path::new(lab).join("spec.json").is_file() { Ok(()) } else {
         Err(Error::Runner(format!("{lab} is not a lab: it holds no spec.json"))) } }
-pub(crate) fn usage_error(message: &str) -> ExitCode { eprintln!("harness: {message}");
+pub(crate) fn usage_error(message: &str) -> ExitCode { log::error!("harness: {message}");
     ExitCode::from(2) }
 fn lab_command(     args: &[String],     command: &str,     values: &[&str],     flags: &[&str],
 ) -> Result<(Parsed, String), ExitCode> {
@@ -95,7 +95,7 @@ pub fn setup_command(_args: &[String]) -> HResult<ExitCode> { sandbox::ensure()?
     print_json(&serde_json::json!({
         "user": state["user"], "network": network, "credentialFile": state["credentialFile"],
         "firewallRule": state["firewallRule"], "elevated": state["elevated"], }))?;
-    eprintln!( "sandbox user {} is ready; outbound traffic is {}", state["user"].as_str().unwrap_or(""), network );
+    log::info!( "sandbox user {} is ready; outbound traffic is {}", state["user"].as_str().unwrap_or(""), network );
     Ok(ExitCode::SUCCESS) }
 pub fn init_command(args: &[String]) -> HResult<ExitCode> {
     let usage = "harness init <spec.json> <lab> --subject <repo>";
@@ -128,12 +128,12 @@ pub fn propose_command(args: &[String]) -> HResult<ExitCode> {
     let proposal = match operations::propose(&spec_of(&lab), Path::new(&lab), task.as_deref()) {
         Ok(proposal) => proposal,
         Err(operations::ProposeError::Refused(message)) => {
-            eprintln!("harness: {message}");
+            log::error!("harness: {message}");
             let _ = report::write_state(Path::new(&lab));
             return Ok(ExitCode::FAILURE);
         }
         Err(operations::ProposeError::Closed(reason)) => {
-            eprintln!("harness: the generation was closed ({}); open a new one", crate::worker::word(reason));
+            log::warn!("harness: the generation was closed ({}); open a new one", crate::worker::word(reason));
             let _ = report::write_state(Path::new(&lab));
             return Ok(ExitCode::FAILURE);
         }

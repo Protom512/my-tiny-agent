@@ -96,7 +96,7 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
         "metric": { "name": spec.objective.metric, "baseValue": proven.base, "reps": requested },
         "gate": proven.gate, "files": files, "agent": agent_summary, "needsApproval": needs, });
     print_json(&report)?;
-    eprintln!( "drafted {} for {} at {}; the base {} is {}; the gate passed on the base and refused mutant.patch{}",
+    log::info!( "drafted {} for {} at {}; the base {} is {}; the gate passed on the base and refused mutant.patch{}",
         out.display(), subject.display(), head, spec.objective.metric, proven.base,
         if approve { "; the generation is open" } else { "" } );
     Ok(ExitCode::SUCCESS) }

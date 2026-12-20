@@ -33,7 +33,7 @@ struct Credential { schema_version: u32,     user: String,
 pub fn setup_cli(rest: &[String]) -> Result<()> { if is_elevated() { let outcome = setup_elevated();
         write_result_log(rest, &outcome);
         outcome?;
-        println!(
+        log::info!(
             "sandbox user {SANDBOX_USER} is ready; outbound traffic is blocked by a Windows Firewall rule scoped to the user"
         );
         Ok(()) } else { let (code, report) = elevate(&["sandbox", "setup"])?;
@@ -56,16 +56,16 @@ pub fn teardown_cli(rest: &[String]) -> Result<()> { if !is_elevated() {
     let outcome = teardown_elevated();
     write_result_log(rest, &outcome);
     outcome?;
-    println!("sandbox user {SANDBOX_USER} and its firewall rule are removed");
+    log::info!("sandbox user {SANDBOX_USER} and its firewall rule are removed");
     Ok(()) }
 fn teardown_elevated() -> Result<()> {    let (code, output) = run_powershell(&format!(
         "Remove-NetFirewallRule -Name '{SANDBOX_RULE_NAME}' -ErrorAction SilentlyContinue" ));
-    if code != 0 { eprintln!("harness: warning: removing the firewall rule failed: {output}"); }
+    if code != 0 { log::warn!("harness: warning: removing the firewall rule failed: {output}"); }
     let name = to_wide(SANDBOX_USER);
     let rc = unsafe { NetUserDel(std::ptr::null(), name.as_ptr()) };
     if rc != 0 && rc != NERR_USER_NOT_FOUND { return Err(Error::Runner(format!("NetUserDel failed with NERR {rc}"))); }
     match cred_path() { Ok(path) => { let _ = std::fs::remove_file(path); }
-        Err(error) => eprintln!("harness: warning: could not locate the credential file ({error})"), }
+        Err(error) => log::warn!("harness: warning: could not locate the credential file ({error})"), }
     Ok(()) }
 pub fn status_json() -> Result<serde_json::Value> { let credential = load_credential().ok();
     let mut value = serde_json::json!({ "user": SANDBOX_USER, "elevated": is_elevated(),
@@ -94,7 +94,7 @@ pub fn run(     argv: &[String],     cwd: &Path,     extra_env: &BTreeMap<String
                 "firewall rule {SANDBOX_RULE_NAME} is missing; re-run `harness sandbox setup` from an elevated shell"
             ))); }
         Err(error) => {
-            eprintln!("harness: warning: could not verify the firewall rule ({error}); continuing as {SANDBOX_USER}"); }
+            log::warn!("harness: warning: could not verify the firewall rule ({error}); continuing as {SANDBOX_USER}"); }
     }
     let lab_root = cwd .parent()
         .ok_or_else(|| Error::Runner(format!("work tree {} has no parent lab", cwd.display())))?;
@@ -482,7 +482,7 @@ fn print_report(report: &str) {
         return;
     }
     if let Some(error) = report.strip_prefix("error: ") {
-        eprintln!("harness: {error}");
+        log::error!("harness: {error}");
     } else {
         println!("{report}");
     }
