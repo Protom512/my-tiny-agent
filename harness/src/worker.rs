@@ -60,11 +60,40 @@ pub(crate) fn word<T: Serialize>(value: T) -> String {
 #[derive(Debug)]
 pub struct WorkerRun {
     pub exit_code: Option<i32>,     pub timed_out: bool,     pub silent: Option<u64>,     pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>, }
+    pub stderr: Vec<u8>,     pub session_dir: Option<std::path::PathBuf>, }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionUsage { pub tokens_in: u64,     pub tokens_out: u64,     pub context: u64, }
+pub fn is_pi_command(program: &str) -> bool {
+    program == "pi" || program.ends_with("pi-launcher.js") || program.ends_with("pi.exe") }
+pub fn session_usage(dir: &std::path::Path, after: std::time::SystemTime) -> Option<SessionUsage> {
+    let mut files: Vec<(std::path::PathBuf, std::time::SystemTime)> = std::fs::read_dir(dir).ok()?
+        .filter_map(|entry| entry.ok()).map(|entry| entry.path())
+        .filter(|path| path.extension().map_or(false, |ext| ext == "jsonl"))
+        .filter_map(|path| path.metadata().ok().and_then(|meta| meta.modified().ok()).map(|modified| (path, modified)))
+        .filter(|(_, modified)| *modified >= after).collect();
+    if files.is_empty() { return None }
+    files.sort_by_key(|(_, modified)| *modified);
+    let mut usage = SessionUsage { tokens_in: 0, tokens_out: 0, context: 0 };
+    let mut seen = false;
+    for (path, _) in files { let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        for line in text.lines() { let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+            let Some(entry) = value.get("usage").filter(|entry| entry.is_object()) else { continue };
+            let read = |field: &str| entry[field].as_u64().unwrap_or(0);
+            usage.tokens_in += read("input");
+            usage.tokens_out += read("output") + read("reasoning");
+            usage.context = read("input") + read("cacheRead");
+            seen = true; } }
+    seen.then_some(usage) }
 const PIPE_GRACE: Duration = Duration::from_secs(5);
 const EXIT_GRACE: Duration = Duration::from_secs(10);
 pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<WorkerRun> { let (program, args) =
         proposer.command.split_first().ok_or_else(|| Error::Runner("proposer.command is empty".into()))?;
+    let mut args = args.to_vec();
+    let session_dir = if is_pi_command(program) { let dir = work.parent().map(|lab| lab.join("sessions"));
+        if let Some(dir) = &dir { let _ = std::fs::create_dir_all(dir);
+            args.retain(|arg| arg != "--no-session");
+            args.push("--session-dir".into()); args.push(dir.to_string_lossy().into_owned()); }
+        dir } else { None };
     let limits = Limits { active_processes: 0, ..Limits::default() };
     let job = Job::create(limits)?;
     let mut command = Command::new(program);
@@ -109,7 +138,7 @@ pub fn run(proposer: &ProposerSpec, work: &Path, prompt: &[u8]) -> Result<Worker
     let stdout = collect(stdout_reader, "stdout reader")?.unwrap_or_else(|| Ok(Vec::new()))?;
     let stderr = collect(stderr_reader, "stderr reader")?.unwrap_or_else(|| Ok(Vec::new()))?;
     let _ = collect(writer, "prompt writer");
-    Ok(WorkerRun { exit_code, timed_out, silent, stdout, stderr }) }
+    Ok(WorkerRun { exit_code, timed_out, silent, stdout, stderr, session_dir }) }
 fn spawn_reader(     pipe: impl std::io::Read + Send + 'static,     last_byte: Arc<Mutex<Instant>>,
 ) -> mpsc::Receiver<std::io::Result<Vec<u8>>> { let (sender, receiver) = mpsc::channel();
     thread::spawn(move || { let mut source = pipe;
@@ -465,5 +494,28 @@ mod tests {
         assert!(run.timed_out);
         assert_eq!(run.exit_code, None);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn session_usage_sums_usage_lines_after_the_marker() {
+        let dir = std::env::temp_dir().join(format!("harness-sessions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.jsonl"), concat!(
+            r#"{"type":"message_update","usage":{"input":10,"output":3,"reasoning":2,"cacheRead":100,"totalTokens":115}}"#,
+            "\n",
+            r#"{"type":"message_update","usage":{"input":5,"output":7,"reasoning":1,"cacheRead":120,"totalTokens":133}}"#,
+            "\n",
+            "{broken json\n",
+            r#"{"type":"other"}"#,
+            "\n")).unwrap();
+        std::fs::write(dir.join("b.json"), "{}").unwrap();
+        let fresh = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        let usage = session_usage(&dir, fresh).unwrap();
+        assert_eq!(usage.tokens_in, 15);
+        assert_eq!(usage.tokens_out, 13);
+        assert_eq!(usage.context, 125);
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        assert!(session_usage(&dir, future).is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

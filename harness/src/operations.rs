@@ -288,8 +288,13 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
     let prompt_path = worker.join("prompt.md");
     std::fs::write(&prompt_path, &prompt)?;
     let worker_at = std::time::Instant::now();
+    let worker_wall = std::time::SystemTime::now();
     let run = crate::worker::run(proposer, &work, &prompt)?;
     charge(&lab, &mut state, worker_at.elapsed().as_secs_f64())?;
+    if let Some(usage) = crate::worker::session_usage(&lab.root().join("sessions"), worker_wall) {
+        lab.append(&mut state, Event::with_generation(Some(generation.id.clone()),
+            EventBody::WorkerUsage(harness_core::event::WorkerUsage {
+                tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, context: usage.context }))?)?; }
     let parent = link.base.clone();
     let proposed = (|| -> std::result::Result<Proposal, ProposeError> {
         std::fs::write(worker.join("stdout.txt"), &run.stdout)?;

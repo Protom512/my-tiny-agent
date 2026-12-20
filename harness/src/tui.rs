@@ -255,6 +255,8 @@ fn event_line(event: &Event) -> String {
         EventBody::ScopeChanged(payload) => format!("scope_changed {}", payload.scope.current.join(",")),
         EventBody::ProposalRefused(payload) => format!("proposal_refused {}", payload.reason),
         EventBody::RetroFailed(payload) => format!("retro_failed {}", payload.reason),
+        EventBody::WorkerUsage(payload) => format!("worker_usage in {} out {} context {}",
+            payload.tokens_in, payload.tokens_out, payload.context),
     }
 }
 pub fn missing_labs_root(parent: &str) -> Error {

@@ -18,7 +18,7 @@ pub enum EventBody { GenerationOpened(GenerationOpened),     GenerationClosed(Ge
     BaselineMeasured(BaselineMeasured),     CandidateProposed(CandidateProposed),
     CandidateMeasured(CandidateMeasured),     CandidateVerdict(CandidateVerdict),
     BudgetSpent(BudgetSpent),     ScopeChanged(ScopeChanged),     ProposalRefused(ProposalRefused),
-    RetroFailed(RetroFailed), }
+    RetroFailed(RetroFailed),     WorkerUsage(WorkerUsage), }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationOpened {
@@ -59,6 +59,9 @@ pub struct ProposalRefused { pub reason: String, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetroFailed { pub reason: String, }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerUsage { pub tokens_in: u64,     pub tokens_out: u64,     pub context: u64, }
 impl Event { pub fn new(body: EventBody) -> Result<Self> { Self::with_generation(None, body) }
     pub fn with_generation(generation: Option<String>, body: EventBody) -> Result<Self> { Ok(Self {
             schema_version: EVENT_SCHEMA_VERSION,             event_id: Uuid::new_v4().to_string(),
