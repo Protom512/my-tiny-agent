@@ -23,6 +23,9 @@ commands a person needs:
   tui [labs_parent_dir]
         show the lab table and the selected lab's candidates in the terminal;
         up/down select a lab, tab toggles candidates/events, r reloads, q quits
+  prune <labs_parent_dir> [--older-than DAYS] [--dry-run]
+        delete the archives of closed generations older than DAYS (default 14) under
+        <labs_parent>/.harness/labs; --dry-run only reports what it would delete
 Every lab command takes the lab as its first argument and reads the spec from the lab:
 init, baseline, evaluate, propose, revise, promote, close, measure.
 Hidden commands kept for scripts: sandbox <setup|teardown|status|exec>.
@@ -195,6 +198,17 @@ pub fn retro_command(args: &[String]) -> HResult<ExitCode> {
     let json = crate::retro::run(Path::new(&lab), parsed.value("--generation"))?;
     println!("{json}");
     Ok(ExitCode::SUCCESS) }
+pub fn prune_command(args: &[String]) -> HResult<ExitCode> {
+    let parsed = match parse_args(args, &["--older-than"], &["--dry-run"]) {
+        Ok(parsed) => parsed,         Err(message) => return Ok(usage_error(&message)),     };
+    let parent = match parsed.positionals.as_slice() { [parent] => parent.clone(), _ => return Ok(usage_error(
+            "usage: harness prune <labs_parent_dir> [--older-than DAYS] [--dry-run]")), };
+    let days = match count(&parsed, "--older-than", 0) { Ok(days) => days,
+        Err(message) => return Ok(usage_error(&message)),     };
+    let report = operations::prune_labs(Path::new(&parent),
+        days.unwrap_or(operations::PRUNE_DEFAULT_DAYS), parsed.given("--dry-run"))?;
+    print_json(&report)?;
+    Ok(ExitCode::SUCCESS) }
 pub fn tui_command(args: &[String]) -> HResult<ExitCode> {
     let parent = match args.first() { Some(dir) => dir.as_str(), None => "." };
     let root = Path::new(parent).join(".harness").join("labs");
@@ -296,5 +310,18 @@ mod tests {
             parse_args(&args(&["a-lab-that-does-not-exist"]), &["--runs", "--wait", "--task"], &[]).unwrap();
         let message = task_of(&parsed, "a-lab-that-does-not-exist").unwrap_err();
         assert!(message.contains("--task"), "{message}");
+    }
+
+    #[test]
+    fn prune_rejects_bad_options() {
+        for argv in [
+            vec!["--older-than", "x"],
+            vec!["a", "b"],
+            vec![],
+            vec!["a", "--dry-run", "b"],
+        ] {
+            let code = prune_command(&args(&argv)).unwrap();
+            assert_eq!(code, ExitCode::from(2), "{argv:?}");
+        }
     }
 }

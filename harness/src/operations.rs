@@ -15,7 +15,7 @@ use crate::lab::Lab;
 use crate::measure::{self, BaselineMeasurement, BaselineOutcome, Evidence, Outcome};
 use crate::rules;
 use crate::spec::{Network, ObjectiveSpec, Spec};
-use time::OffsetDateTime;
+use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 use std::cell::RefCell;
 thread_local! {
     static NARRATION: RefCell<Vec<String>> = RefCell::new(Vec::new());
@@ -708,9 +708,53 @@ fn archive(lab: &Lab, generation: &str) -> Result<PathBuf> { let archive = lab.a
                 Err(error) if (error.kind() == std::io::ErrorKind::PermissionDenied
                     || error.raw_os_error() == Some(32)) && std::time::Instant::now() < until => {
                     std::thread::sleep(std::time::Duration::from_millis(200)); }
-                Err(error) => return Err(error.into()) } } }
+                Err(error) => return Err(error.into()) } }
+        strip_build_artifacts(&code)?; }
     if lab.spec().exists() { std::fs::copy(lab.spec(), archive.join("spec.json"))?; }
     Ok(archive) }
+const BUILD_ARTIFACT_DIRS: [&str; 2] = ["target", "node_modules"];
+fn strip_build_artifacts(code: &Path) -> Result<()> { for name in BUILD_ARTIFACT_DIRS {
+        let artifact = code.join(name);
+        if artifact.is_dir() { std::fs::remove_dir_all(&artifact)?; } }
+    Ok(()) }
+pub const PRUNE_DEFAULT_DAYS: u64 = 14;
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneEntry { pub lab: String, pub generation: String, pub archive: PathBuf, pub bytes: u64, }
+#[derive(Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneReport { pub dry_run: bool, pub older_than_days: u64, pub entries: Vec<PruneEntry>, pub bytes: u64, }
+pub fn prune_labs(labs_parent: &Path, older_than_days: u64, dry_run: bool) -> Result<PruneReport> {
+    let labs = labs_parent.join(".harness").join("labs");
+    if !labs.is_dir() { return Err(Error::Runner(format!(
+            "{} holds no .harness/labs to prune", labs_parent.display()))); }
+    let cutoff = OffsetDateTime::now_utc() - Duration::days(older_than_days.min(10_000) as i64);
+    let mut report = PruneReport { dry_run, older_than_days, ..Default::default() };
+    for found in std::fs::read_dir(&labs)? { let found = found?; let path = found.path();
+        if !path.is_dir() || !path.join("spec.json").is_file() { continue; }
+        let lab = Lab::new(&path);
+        let state = match lab.state() { Ok(state) => state, Err(_) => continue };
+        if state.current_generation.is_some() { continue; }
+        let name = path.file_name().map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        for (id, generation) in &state.generations {
+            if generation.status != GenerationStatus::Closed { continue; }
+            let Some(closed_at) = generation.closed_at.as_deref() else { continue };
+            let Ok(closed) = OffsetDateTime::parse(closed_at, &Rfc3339) else { continue };
+            if closed >= cutoff { continue; }
+            let archive = lab.archive(id);
+            if !archive.is_dir() { continue; }
+            let bytes = tree_bytes(&archive)?;
+            if !dry_run { std::fs::remove_dir_all(&archive)?; }
+            report.entries.push(PruneEntry { lab: name.clone(), generation: id.clone(), archive, bytes }); } }
+    report.entries.sort_by(|a, b| (&a.lab, &a.generation).cmp(&(&b.lab, &b.generation)));
+    report.bytes = report.entries.iter().map(|entry| entry.bytes).sum();
+    Ok(report) }
+fn tree_bytes(path: &Path) -> Result<u64> { let mut total = 0;
+    for found in std::fs::read_dir(path)? { let found = found?; let child = found.path();
+        if found.file_type().map(|kind| kind.is_dir()).unwrap_or(false) { total += tree_bytes(&child)?; }
+        else { total += found.metadata()?.len(); } }
+    Ok(total) }
 fn baseline_stats(generation: &Generation, spec: &Spec) -> Result<(u32, BaselineStats)> {
     let epoch = generation .baseline_epochs .iter() .max_by_key(|e| e.epoch)
         .ok_or_else(|| Error::Runner("no baseline measurement".into()))?;
@@ -735,6 +779,7 @@ fn verify_commit(repo: &Path, commit: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::git;
+    use harness_core::state::{Budget, Scope};
     use std::fs;
 
     fn temp_dir() -> std::path::PathBuf {
@@ -1138,6 +1183,144 @@ mod tests {
 
     fn improved(ms: f64) -> String {
         format!(r#"{{"schemaVersion":1,"metrics":[{{"name":"ms","value":{ms},"direction":"lower"}}]}}"#)
+    }
+
+    #[test]
+    fn archive_excludes_build_artifacts() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        init(&spec_path, &lab, &subject, None).unwrap();
+
+        let work = Lab::new(&lab).work();
+        fs::write(work.join("result.json"), improved(50.0)).unwrap();
+        let candidate = git::commit_all(&work, "halve ms").unwrap().unwrap();
+        let evaluation = evaluate(&spec_path, &lab, Some(&candidate)).unwrap();
+        assert_eq!(evaluation.verdict, Verdict::Keep);
+
+        fs::create_dir_all(work.join("target").join("debug")).unwrap();
+        fs::write(work.join("target").join("debug").join("binary"), "junk").unwrap();
+        fs::create_dir_all(work.join("node_modules").join("left-pad")).unwrap();
+        fs::write(work.join("node_modules").join("left-pad").join("index.js"), "junk").unwrap();
+
+        let closed = close_generation(&lab).unwrap();
+        let code = closed.archive.join("code");
+        assert!(code.join(".git").exists(), "the close keeps the source");
+        assert!(code.join("result.json").is_file(), "the close keeps the source");
+        assert!(!code.join("target").exists(), "the archive holds a cargo target");
+        assert!(!code.join("node_modules").exists(), "the archive holds node_modules");
+
+        let promoted = promote(&spec_path, &lab, &subject, false).unwrap();
+        assert_eq!(promoted, candidate);
+        assert_eq!(git::head(&subject).unwrap(), candidate);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn days_ago(days: i64) -> OffsetDateTime { OffsetDateTime::now_utc() - Duration::days(days) }
+    fn lab_event(generation: &str, at: OffsetDateTime, body: EventBody) -> Event {
+        let mut event = Event::with_generation(Some(generation.to_string()), body).unwrap();
+        event.at = at.format(&Rfc3339).unwrap();
+        event }
+    fn lab_opened(id: &str, at: OffsetDateTime) -> Event {
+        lab_event(id, at, EventBody::GenerationOpened(GenerationOpened {
+            id: id.into(), class: TransformClass::Tune, spec_hash: "s".into(), oracle_hash: "o".into(),
+            gate_hash: "g".into(), base_commit: "abc".into(), budget: Budget::default(), scope: Scope::default(), })) }
+    fn lab_closed(id: &str, at: OffsetDateTime) -> Event {
+        lab_event(id, at, EventBody::GenerationClosed(GenerationClosed { reason: CloseReason::Human })) }
+    fn lab_events(lab: &Path, events: &[Event]) { for event in events {
+        harness_core::log::append(&lab.join("events.jsonl"), event).unwrap(); } }
+    fn prune_lab(parent: &Path, name: &str) -> PathBuf {
+        let lab = parent.join(".harness").join("labs").join(name);
+        fs::create_dir_all(&lab).unwrap();
+        fs::write(lab.join("spec.json"), "{}").unwrap();
+        lab }
+    fn prune_fixture(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let parent = root.join("parent");
+        let stale = prune_lab(&parent, "stale");
+        let fresh = prune_lab(&parent, "fresh");
+        let running = prune_lab(&parent, "running");
+        let recent = OffsetDateTime::now_utc();
+        fs::create_dir_all(stale.join("archive").join("gen-stale").join("code")).unwrap();
+        fs::write(stale.join("archive").join("gen-stale").join("code").join("file.txt"), "hello").unwrap();
+        lab_events(&stale, &[lab_opened("gen-stale", days_ago(30)), lab_closed("gen-stale", days_ago(30))]);
+        fs::create_dir_all(fresh.join("archive").join("gen-fresh").join("code")).unwrap();
+        fs::write(fresh.join("archive").join("gen-fresh").join("code").join("file.txt"), "hello").unwrap();
+        lab_events(&fresh, &[lab_opened("gen-fresh", recent), lab_closed("gen-fresh", recent)]);
+        fs::create_dir_all(running.join("archive").join("gen-old").join("code")).unwrap();
+        fs::write(running.join("archive").join("gen-old").join("code").join("file.txt"), "hello").unwrap();
+        fs::create_dir_all(running.join("work")).unwrap();
+        fs::write(running.join("work").join("live.txt"), "live").unwrap();
+        lab_events(&running, &[
+            lab_opened("gen-old", days_ago(100)), lab_closed("gen-old", days_ago(100)),
+            lab_opened("gen-open", days_ago(1)) ]);
+        let stray = parent.join(".harness").join("labs").join("notalab");
+        fs::create_dir_all(stray.join("archive").join("gen-x")).unwrap();
+        fs::write(stray.join("archive").join("gen-x").join("keep.txt"), "keep").unwrap();
+        (stale, fresh, running) }
+
+    #[test]
+    fn prune_removes_closed_labs() {
+        let root = temp_dir();
+        let parent = root.join("parent");
+        let (stale, fresh, running) = prune_fixture(&root);
+
+        let kept = prune_labs(&parent, 60, false).unwrap();
+        assert_eq!(kept.older_than_days, 60);
+        assert!(kept.entries.is_empty(), "a wider cutoff keeps the month-old archive");
+        assert!(stale.join("archive").join("gen-stale").join("code").join("file.txt").exists());
+
+        let report = prune_labs(&parent, 14, false).unwrap();
+        assert_eq!(report.entries.len(), 1);
+        let entry = &report.entries[0];
+        assert_eq!((entry.lab.as_str(), entry.generation.as_str()), ("stale", "gen-stale"));
+        assert_eq!(entry.bytes, 5);
+        assert_eq!(report.bytes, 5);
+        assert!(!report.dry_run);
+        assert!(!stale.join("archive").join("gen-stale").exists());
+        assert!(stale.join("spec.json").exists());
+        assert!(stale.join("events.jsonl").exists());
+        assert!(fresh.join("archive").join("gen-fresh").join("code").join("file.txt").exists());
+        assert!(running.join("archive").join("gen-old").join("code").join("file.txt").exists());
+        assert!(running.join("work").join("live.txt").exists());
+        let stray = parent.join(".harness").join("labs").join("notalab");
+        assert!(stray.join("archive").join("gen-x").join("keep.txt").exists());
+
+        let again = prune_labs(&parent, 14, false).unwrap();
+        assert!(again.entries.is_empty());
+        assert_eq!(again.bytes, 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn prune_keeps_open_labs_and_recent() {
+        let root = temp_dir();
+        let parent = root.join("parent");
+        let (stale, fresh, running) = prune_fixture(&root);
+
+        let report = prune_labs(&parent, 14, true).unwrap();
+        assert!(report.dry_run);
+        assert_eq!(report.entries.len(), 1);
+        assert_eq!(report.entries[0].bytes, 5);
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(json.contains("\"dryRun\":true"), "{json}");
+        assert!(json.contains("\"lab\":\"stale\""), "{json}");
+        assert!(json.contains("\"generation\":\"gen-stale\""), "{json}");
+        assert!(json.contains("\"archive\":"), "{json}");
+        assert!(json.contains("\"bytes\":5"), "{json}");
+        assert!(stale.join("archive").join("gen-stale").join("code").join("file.txt").exists());
+        assert!(fresh.join("archive").join("gen-fresh").join("code").join("file.txt").exists());
+        assert!(running.join("archive").join("gen-old").join("code").join("file.txt").exists());
+
+        let code = crate::cli::prune_command(&[parent.display().to_string()]).unwrap();
+        assert_eq!(code, std::process::ExitCode::SUCCESS);
+        assert!(!stale.join("archive").join("gen-stale").exists());
+        assert!(fresh.join("archive").join("gen-fresh").join("code").join("file.txt").exists());
+        assert!(running.join("archive").join("gen-old").join("code").join("file.txt").exists());
+        assert!(running.join("work").join("live.txt").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
