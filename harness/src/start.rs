@@ -42,8 +42,8 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
     let head = match git::head(&subject) { Ok(head) => head,         Err(_) => { return Err(Error::Runner(format!(
                 "the subject {} is no git repository with commits; make an initial commit first", subject.display() )))
         } };
-    match git::changes(&subject) { Ok(list) if !list.is_empty() => { return Err(Error::Runner(format!(
-                "the subject has uncommitted changes ({}); commit them first, the draft is proved on a clean base",
+    match git::modified_tracked(&subject) { Ok(list) if !list.is_empty() => { return Err(Error::Runner(format!(
+                "the subject has modified tracked files ({}); commit or stash them first, the draft is proved on a clean base",
                 list.join(", ") ))) }
         Ok(_) => {}
         Err(error) => { return Err(Error::Runner(format!( "cannot inspect the subject for uncommitted changes: {error}"

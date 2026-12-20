@@ -621,7 +621,8 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
         TransformClass::Optimize if approve_optimize => {}
         TransformClass::Optimize => { return Err(Error::Runner("optimize promotion needs human approval".into())); }
         TransformClass::Explore => { return Err(Error::Runner("explore candidates are memo-only".into())); } }
-    if !git::is_clean(subject)? { return Err(Error::Runner("subject has uncommitted changes".into())); }
+    if !git::modified_tracked(subject)?.is_empty() { return Err(Error::Runner(
+        "subject has modified tracked files; commit or stash them, the ff-only merge refuses to overwrite them".into(), )); }
     let head = git::head(subject)?;
     let ancestor = git::is_ancestor(&code, &head, &candidate.commit).unwrap_or(false);
     if !ancestor { return Err(Error::Runner(format!(

@@ -26,6 +26,11 @@ pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> Result<bool
         Some(0) => Ok(true),         Some(1) => Ok(false),         _ => Err(Error::Runner(format!(
             "git merge-base failed: {}", String::from_utf8_lossy(&output.stderr).trim() ))),     } }
 pub fn is_clean(repo: &Path) -> Result<bool> { Ok(changes(repo)?.is_empty()) }
+pub fn modified_tracked(repo: &Path) -> Result<Vec<String>> {
+    let mut listed = split_raw(&run(repo, &["diff", "--name-only", "-z", "HEAD"])?);
+    listed.sort();
+    listed.dedup();
+    Ok(listed) }
 pub fn clone_at(subject: &Path, work: &Path, commit: &str) -> Result<()> { if work.exists() {
         return Err(Error::Runner(format!("work tree already exists: {}", work.display()))); }
     let parent = work.parent().ok_or_else(|| Error::Runner("work tree has no parent".into()))?;
@@ -142,6 +147,17 @@ mod tests {
         run(&dir, &["commit", "--quiet", "-m", "base"]).unwrap();
         let head = head(&dir).unwrap();
         (dir, head)
+    }
+
+    #[test]
+    fn modified_tracked_ignores_untracked_files() {
+        let (subject, _base) = repo_with_commit();
+        assert!(modified_tracked(&subject).unwrap().is_empty());
+        fs::write(subject.join("a.txt"), "changed").unwrap();
+        fs::write(subject.join("Handoff.md"), "notes").unwrap();
+        assert_eq!(modified_tracked(&subject).unwrap(), vec!["a.txt".to_string()]);
+        assert!(!is_clean(&subject).unwrap());
+        fs::remove_dir_all(subject).unwrap();
     }
 
     #[test]
