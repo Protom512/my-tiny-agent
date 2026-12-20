@@ -63,6 +63,13 @@ pub fn check_subject(subject: &str) -> Result<()> {
             [a, slash, c] if a.is_ascii_digit() && (*slash == '/' || *slash == '／') && c.is_ascii_digit() )) {
         return Err(Error::Runner(format!(
             "commit subject reports a score ({subject:?}); say what changed instead"))); }
+    if lowered.contains("検収") && (lowered.contains("pass") || lowered.contains("パス")) {
+        return Err(Error::Runner(format!(
+            "commit subject reports a score ({subject:?}); say what changed instead"))); }
+    const COMPLETION: [&str; 6] = ["完了しました", "完了しています", "完了です", "作業は完了", "報告します", "ご報告"];
+    if COMPLETION.iter().any(|needle| lowered.contains(needle)) {
+        return Err(Error::Runner(format!(
+            "commit subject reports completion ({subject:?}); say what changed instead"))); }
     Ok(()) }
 #[cfg(test)]
 mod tests {
@@ -317,5 +324,24 @@ mod tests {
         let (_, much_later) = budget_used(&closed, generation, opened_at + Duration::seconds(500));
         assert_eq!(at_close, 10);
         assert_eq!(much_later, 10);
+    }
+
+    #[test]
+    fn the_subject_rule_rejects_completion_reports_and_keeps_change_notes() {
+        for bad in [
+            "完了しました。acceptance 5/5 を達成しています。",
+            "作業は完了しています。最終確認の結果を報告します。",
+            "完了です。",
+            "検収チェック全部 pass しました。",
+            "12/12 checks passed",
+            "実装が完了しましたのでご報告します。",
+        ] {
+            assert!(check_subject(bad).is_err(), "should reject: {bad}"); }
+        for good in [
+            "epg example を examples/epg に追加する",
+            "リファクタを完了させる",
+            "ログ出力を env_logger に移す",
+        ] {
+            assert!(check_subject(good).is_ok(), "should accept: {good}"); }
     }
 }
