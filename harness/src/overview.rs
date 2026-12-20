@@ -30,15 +30,15 @@ fn line(path: &Path) -> LabLine {
             let reason = value["reason"].as_str().unwrap_or("unknown reason").to_string();
             return LabLine { name, status: "dead".into(),
                 last_event_at: value["failedAt"].as_str().map(str::to_string), detail: reason }; } }
-    if let Some(reason) = logged_failure(path) {
-        return LabLine { name, status: "dead".into(), last_event_at: modified_at(path.join("start.log")),
-            detail: reason }; }
     let lab = Lab::new(path);
     if lab.events().exists() {
         return match lab.state() {
             Ok(state) => line_of_state(name, &state, last_event_at(&lab.events())),
             Err(error) => LabLine { name, status: "unknown".into(), last_event_at: None,
                 detail: format!("unreadable events: {error}") }, }; }
+    if let Some(reason) = logged_failure(path) {
+        return LabLine { name, status: "dead".into(), last_event_at: modified_at(path.join("start.log")),
+            detail: reason }; }
     if !path.join("spec.json").is_file() {
         return LabLine { name, status: "new".into(), last_event_at: None, detail: "no spec yet".into() }; }
     let detail = if path.join("task.md").is_file() { "drafted, ready to start" } else { "drafted, no task.md" };
