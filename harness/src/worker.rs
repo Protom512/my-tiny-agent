@@ -24,6 +24,8 @@ pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
          Worker must stop by {limit}.\n\
          You may edit only: {scope}\n\
          Do not run git; the harness commits for you.\n\
+         Commit subject: one Japanese sentence saying what changed\n\
+         (例: 「epg example を examples/epg に追加する」)。結果報告・点数(12/12 など)・完了宣言は書かない。\n\
          Subject file: {subject_file}\n",
         id = p.candidate,         work = p.work.display(),         metric = p.metric,
         direction = word(p.direction),         baseline = number(p.baseline), scope = p.scope.join(", "),
@@ -248,6 +250,8 @@ mod tests {
              Worker must stop by 2026-12-13T07:12:31Z.\n\
              You may edit only: src, Cargo.toml\n\
              Do not run git; the harness commits for you.\n\
+             Commit subject: one Japanese sentence saying what changed\n\
+             (例: 「epg example を examples/epg に追加する」)。結果報告・点数(12/12 など)・完了宣言は書かない。\n\
              Subject file: C:\\labs\\x\\worker\\cand-c\\subject.txt\n\
              \n\
              ## Task\n\
@@ -291,6 +295,8 @@ mod tests {
              Worker must stop by 2026-12-13T07:12:31Z.\n\
              You may edit only: src\n\
              Do not run git; the harness commits for you.\n\
+             Commit subject: one Japanese sentence saying what changed\n\
+             (例: 「epg example を examples/epg に追加する」)。結果報告・点数(12/12 など)・完了宣言は書かない。\n\
              Subject file: /labs/x/worker/cand-a/subject.txt\n"
         );
     }
@@ -328,6 +334,8 @@ mod tests {
              Worker must stop by 2026-12-13T07:12:31Z.\n\
              You may edit only: \n\
              Do not run git; the harness commits for you.\n\
+             Commit subject: one Japanese sentence saying what changed\n\
+             (例: 「epg example を examples/epg に追加する」)。結果報告・点数(12/12 など)・完了宣言は書かない。\n\
              Subject file: /labs/x/worker/cand-c/subject.txt\n\
              \n\
              ## Failed checks\n\

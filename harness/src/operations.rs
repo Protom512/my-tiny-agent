@@ -23,7 +23,7 @@ thread_local! {
 pub(crate) fn narrate(line: String) { NARRATION.with(|buffer| buffer.borrow_mut().push(line)); }
 pub(crate) fn flush_narration() {
     NARRATION.with(|buffer| {
-        for line in buffer.borrow().iter() { eprintln!("{line}"); }
+        for line in buffer.borrow().iter() { log::info!("{line}"); }
         buffer.borrow_mut().clear();
     });
 }
@@ -469,8 +469,8 @@ fn loop_generation(state: &State) -> Option<&Generation> {
     state .current_generation .as_ref() .and_then(|id| state.generations.get(id))
         .or_else(|| state.generations.values().max_by_key(|generation| generation.opened_at.clone())) }
 fn clean_up_after_worker(work: &Path, parent: &str, snapshot: &git::RepoSnapshot) {
-    if let Err(error) = git::restore_repo(work, snapshot) { eprintln!("harness: {error}"); }
-    if let Err(error) = git::discard_changes(work, parent) { eprintln!("harness: {error}"); } }
+    if let Err(error) = git::restore_repo(work, snapshot) { log::warn!("harness: {error}"); }
+    if let Err(error) = git::discard_changes(work, parent) { log::warn!("harness: {error}"); } }
 fn refusal(run: &crate::worker::WorkerRun, timeout_sec: u64, work: &Path, base: &str, snapshot: &git::RepoSnapshot, universe: &[String]) -> Result<Option<String>> {
     if run.timed_out { return Ok(Some(format!("worker timed out after {timeout_sec}s"))); }
     if let Some(seconds) = run.silent { return Ok(Some(format!("worker was silent for {seconds}s"))); }
@@ -632,7 +632,7 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
     else if !git::is_clean(&code)? {
         return Err(Error::Runner("the archived code has uncommitted changes".into())); }
     let promotion_at = std::time::Instant::now();
-    eprintln!("promote: measuring the keep {} again", candidate.id);
+    log::info!("promote: measuring the keep {} again", candidate.id);
     let outcome = measure::measure(&spec, &code, &lab.blobs())?;
     if was_open { charge(&lab, &mut state, promotion_at.elapsed().as_secs_f64())?; }
     match outcome { Outcome::Measured(measured) => { if measured.result.gate.status != GateStatus::Pass {
@@ -650,7 +650,7 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
             return Err(Error::Runner(format!("promotion measurement crashed: {reason}"))); }
         Outcome::Invalid { reason, .. } => {
             return Err(Error::Runner(format!("promotion measurement invalid: {reason}"))); } }
-    eprintln!("promote: landing the keep {} on the subject", candidate.id);
+    log::info!("promote: landing the keep {} on the subject", candidate.id);
     git::fetch_from(subject, &code, &candidate.commit)?;
     git::run(subject, &["merge", "--quiet", "--ff-only", "FETCH_HEAD"])?;
     let promoted = git::head(subject)?;
@@ -1446,7 +1446,7 @@ mod tests {
             lab.work().display()
         )), "{prompt}");
         assert!(prompt.contains(&format!(
-            "\nYou may edit only: result.json\nDo not run git; the harness commits for you.\nSubject file: {}\n\n## Task\nMake it fast.\n",
+            "\nYou may edit only: result.json\nDo not run git; the harness commits for you.\nCommit subject: one Japanese sentence saying what changed\n(例: 「epg example を examples/epg に追加する」)。結果報告・点数(12/12 など)・完了宣言は書かない。\nSubject file: {}\n\n## Task\nMake it fast.\n",
             lab.worker(&proposal.candidate).join("subject.txt").display()
         )), "{prompt}");
         let received = fs::read_to_string(root.join("prompt-copy.txt")).unwrap();
