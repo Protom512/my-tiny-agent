@@ -28,6 +28,11 @@ description: my-tiny-agent の lab 工場(.harness)を操作するときの規�
 - worker への追加指示は task.md か request.txt に書く。件名は「何を変えたか」(結果報告・完了報告は runner が拒否)
 - proof が落ちたら死因を変えずに直す: 同一死因 2 回で契約側の欠陥と断定し、契約を直す
 
+## 契約の落とし穴
+- workspace members や依存追加を含むタスクは spec scope に **Cargo.lock** を入れる(rune1 で lock 更新だけで拒否された)
+- gate-on-base は「変更なし」で pass するのが正。空 diff を fail 扱いする検査を gate に書かせない
+- 未追跡産物(blobs/ 等)を gate が変更として数えると base 落ちする(tui1b/ase1 の同一死因)
+
 ## 死因の読み方
 - start が死んだら start-failed.json → 無ければ start.log 最終行の `harness: ...`
 - 起草タイムアウト 3600s が常態なら契約を軽くする。silent kill は「the drafting agent was silent for Ns」
