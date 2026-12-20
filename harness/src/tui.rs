@@ -1,6 +1,6 @@
-use std::io::Stdout;
+use std::io::{Stdout, Write};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::lab::Lab;
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEventKind};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
@@ -55,15 +55,29 @@ fn drive(terminal: &mut Terminal<CrosstermBackend<Stdout>>, labs_root: &Path, su
     let mut focus = Focus::Candidates;
     let mut notice = String::new();
     let mut table_state = TableState::default();
+    let mut input: Option<String> = None;
     table_state.select((!labs.is_empty()).then_some(0));
     loop {
-        terminal.draw(|frame| ui(frame, &labs, selected, focus, &notice, &mut table_state))?;
+        terminal.draw(|frame| ui(frame, &labs, selected, focus, &notice, &mut table_state, input.as_deref()))?;
         if !crossterm::event::poll(Duration::from_millis(200))? { continue; }
         if let TermEvent::Key(key) = crossterm::event::read()? {
             if key.kind != KeyEventKind::Press { continue; }
+            if let Some(line) = input.as_mut() {
+                match key.code {
+                    KeyCode::Char(c) => line.push(c),
+                    KeyCode::Backspace => { line.pop(); }
+                    KeyCode::Esc => { input = None; notice.clear(); }
+                    KeyCode::Enter => {
+                        let request = std::mem::take(&mut input).unwrap_or_default();
+                        input = None;
+                        if !request.trim().is_empty() {
+                            return start_from_request(terminal, labs_root, subject, request.trim()); } }
+                    _ => {} }
+                continue; }
             match key.code {
                 KeyCode::Char('q') => return Ok(()),
                 KeyCode::Char('r') => { labs = list_labs(labs_root); reload(&labs, &mut selected, &mut table_state); }
+                KeyCode::Char('n') => { input = Some(String::new()); notice = "request: (type the lab request in one line; Enter starts the drafting agent, Esc cancels)".into(); }
                 KeyCode::Char('p') => { notice = if let Some(lab) = labs.get(selected) {
                         match promote_pending(labs_root, subject, &lab.name) {
                             Ok(commit) => format!("promoted {}", commit.get(..8).unwrap_or(&commit)),
@@ -79,11 +93,35 @@ fn drive(terminal: &mut Terminal<CrosstermBackend<Stdout>>, labs_root: &Path, su
         }
     }
 }
+fn start_from_request(terminal: &mut Terminal<CrosstermBackend<Stdout>>, labs_root: &Path, subject: &Path, request: &str) -> Result<()> {
+    crossterm::terminal::disable_raw_mode()?;
+    crossterm::execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let harness_root = labs_root.parent().unwrap_or(labs_root);
+    let requests = harness_root.join("requests");
+    std::fs::create_dir_all(&requests)
+        .map_err(|error| Error::Runner(format!("cannot create {}: {error}", requests.display())))?;
+    let request_path = requests.join(format!("nl-{stamp}.txt"));
+    std::fs::write(&request_path, request)
+        .map_err(|error| Error::Runner(format!("cannot write {}: {error}", request_path.display())))?;
+    let out = labs_root.join(format!("lab-auto-{stamp}"));
+    println!("starting a lab from the request at {} into {}", request_path.display(), out.display());
+    println!("the drafting agent runs in this terminal; leave it alone until it finishes\n");
+    std::io::stdout().flush().ok();
+    let subject_text = subject.display().to_string();
+    let out_text = out.display().to_string();
+    let request_text = request_path.display().to_string();
+    let outcome = crate::start::command(&["--subject".into(), subject_text, "--request".into(), request_text,
+        "--out".into(), out_text, "--approve".into()]);
+    match outcome {
+        Ok(_) => println!("\nthe lab is open at {}; run `harness tui` to watch it", out.display()),
+        Err(error) => println!("\nthe start failed: {error}\nrun `harness tui` to go back"), }
+    Ok(()) }
 fn reload(labs: &[LabView], selected: &mut usize, table_state: &mut TableState) {
     *selected = (*selected).min(labs.len().saturating_sub(1));
     table_state.select((!labs.is_empty()).then_some(*selected));
 }
-fn ui(frame: &mut Frame, labs: &[LabView], selected: usize, focus: Focus, notice: &str, table_state: &mut TableState) {
+fn ui(frame: &mut Frame, labs: &[LabView], selected: usize, focus: Focus, notice: &str, table_state: &mut TableState, input: Option<&str>) {
     let areas = Layout::vertical([Constraint::Percentage(45), Constraint::Length(1), Constraint::Min(10)])
         .split(frame.area());
     let header = Row::new(["lab", "generation", "close", "candidates", "frontier", "seconds"]).bold();
@@ -94,10 +132,14 @@ fn ui(frame: &mut Frame, labs: &[LabView], selected: usize, focus: Focus, notice
         Cell::from(lab.close_reason.clone()), Cell::from(lab.candidate_total.to_string()),
         Cell::from(lab.frontier.clone()), Cell::from(format!("{:.1}", lab.spent_seconds))]));
     let table = Table::new(rows, widths).header(header)
-        .block(Block::bordered().title("labs (r: reload, p: promote, q: quit)"))
+        .block(Block::bordered().title("labs (r: reload, n: new lab, p: promote, q: quit)"))
         .row_highlight_style(Style::new().reversed());
     frame.render_stateful_widget(table, areas[0], table_state);
-    frame.render_widget(Paragraph::new(notice), areas[1]);
+    let line = match input {
+        Some(line) => format!("request: {line}_"),
+        None => notice.to_string(),
+    };
+    frame.render_widget(Paragraph::new(line), areas[1]);
     let detail = labs.get(selected).map(|lab| detail(lab, focus)).unwrap_or_else(|| "no labs".into());
     let title = if focus == Focus::Candidates { "detail (candidates | tab: events | p: promote)" }
         else { "detail (events | tab: candidates | p: promote)" };
