@@ -20,6 +20,7 @@ impl Lab {    pub fn new(root: impl Into<PathBuf>) -> Self { let root = root.int
     pub fn append(&self, state: &mut State, event: Event) -> Result<()> { fold::apply(state, &event)?;
         harness_core::log::append(&self.events(), &event)?;
         self.refresh_active(state, &event);
+        self.refresh_index();
         Ok(()) }
     fn refresh_active(&self, state: &State, event: &Event) {
         let Some(name) = self.root.file_name().and_then(|name| name.to_str()) else { return };
@@ -35,6 +36,20 @@ impl Lab {    pub fn new(root: impl Into<PathBuf>) -> Self { let root = root.int
         if let Ok(body) = serde_json::to_string_pretty(&ActiveLabs { labs }) {
             if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
             let _ = std::fs::write(&path, body); } }
+    fn refresh_index(&self) {
+        let Some(path) = self.root.parent().and_then(|labs| labs.parent()).map(|harness| harness.join("INDEX.md")) else { return };
+        const START: &str = "<!-- auto:labs -->\n";
+        const END: &str = "<!-- /auto:labs -->";
+        let Ok(text) = std::fs::read_to_string(&path) else { return };
+        let Some(begin) = text.find(START) else { return };
+        let body_at = begin + START.len();
+        let Some(tail_at) = text[body_at..].find(END) else { return };
+        let rows = crate::overview::list(self.root.parent().unwrap()).iter().map(|lab| {
+            let at = lab.last_event_at.clone().unwrap_or_default();
+            let stamp = if at.is_empty() { String::new() } else { format!(" ({at})") };
+            format!("- {}: {} — {}{}", lab.name, lab.status, lab.detail, stamp) }).collect::<Vec<_>>().join("\n");
+        let updated = format!("{}{}\n\n{}", &text[..body_at], rows, &text[body_at + tail_at..]);
+        let _ = std::fs::write(&path, updated); }
     #[cfg(test)]
     fn active_labs(&self) -> Vec<String> { let path = self.root.parent().and_then(|labs| labs.parent()).map(|harness| harness.join("dashboard").join("active.json"));
         path.and_then(|path| std::fs::read(path).ok())
@@ -67,12 +82,18 @@ mod tests {
         let lab = Lab::new(harness_root.join("labs").join("lab-x"));
         std::fs::create_dir_all(lab.root()).unwrap();
         let mut state = State::default();
+        let index = harness_root.join("INDEX.md");
+        std::fs::write(&index, "# index\n<!-- auto:labs -->\nold line\n<!-- /auto:labs -->\n").unwrap();
         let open = Event::with_generation(Some("g1".into()), EventBody::GenerationOpened(GenerationOpened {
             id: "g1".into(), class: TransformClass::Tune, spec_hash: "s".into(), oracle_hash: "o".into(),
             gate_hash: "g".into(), base_commit: "b".into(), budget: Budget::default(), scope: Scope::default(),
         })).unwrap();
         lab.append(&mut state, open).unwrap();
         assert_eq!(lab.active_labs(), vec!["lab-x".to_string()]);
+        let index_text = std::fs::read_to_string(&index).unwrap();
+        assert!(index_text.contains("- lab-x: open"), "{index_text}");
+        assert!(index_text.contains("<!-- /auto:labs -->"));
+        assert!(index_text.starts_with("# index\n<!-- auto:labs -->\n"));
         let close = Event::with_generation(Some("g1".into()), EventBody::GenerationClosed(GenerationClosed {
             reason: CloseReason::Human })).unwrap();
         lab.append(&mut state, close).unwrap();
