@@ -24,9 +24,10 @@ description: my-tiny-agent の lab 工場(.harness)を操作するときの規�
 4. 閉じる: `harness close .harness/labs/<name>`(reason=human)
 
 ## 作業の分担(エージェントが守る線)
-- 契約(spec.json/oracle.py/gate.py/task.md)と要求文は**運用側(私)**が直す。gate.py 等を直したら `oracle_hash`/`gate_hash`(LAB_FROZEN_HASH)を再計算して同期
-- worker への追加指示は task.md か request.txt に書く。件名は「何を変えたか」(結果報告・完了報告は runner が拒否)
-- proof が落ちたら死因を変えずに直す: 同一死因 2 回で契約側の欠陥と断定し、契約を直す
+- 私(運用エージェント)が直接編集してよいのは**要求文と監視のみ**。ハーネスのコードも lab の契約ファイル(spec.json/oracle.py/gate.py/task.md)も直接編集しない
+- 死因を解析したら、修正は**自然言語の依頼**で worker エージェントにさせる(ハーネス改修・契約修正とも)。gate.py 等を直したら LAB_FROZEN_HASH/oracle_hash/gate_hash の再計算と同期まで依頼に含める
+- worker への追加指示も同様に自然言語で。件名は「何を変えたか」(結果報告・完了報告は runner が拒否)
+- 同一死因が反復したら契約側の欠陥。ただし直すのも自然言語依頼。3回目で依頼を出す
 
 ## 契約の落とし穴
 - workspace members や依存追加を含むタスクは spec scope に **Cargo.lock** を入れる(rune1 で lock 更新だけで拒否された)
