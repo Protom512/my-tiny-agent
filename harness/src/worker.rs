@@ -178,6 +178,26 @@ pub fn commit_subject(stdout: &[u8], candidate: &str) -> String {
                 .unwrap_or_else(|| format!("candidate {candidate}"))
         })
 }
+pub fn diff_subject(work: &Path, parent: &str, stdout: &[u8], candidate: &str) -> String {
+    let from_stdout = commit_subject(stdout, candidate);
+    if crate::rules::check_subject(&from_stdout).is_ok() {
+        return from_stdout;
+    }
+    let names = crate::git::run(work, &["diff", "--name-only", parent]).unwrap_or_default();
+    let mut stems: Vec<String> = Vec::new();
+    for line in names.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let file = line.replace('\\', "/");
+        let stem = file.rsplit('/').next().unwrap_or(&file).trim_end_matches(".rs");
+        if !stems.iter().any(|existing| existing == stem) {
+            stems.push(stem.to_string());
+        }
+        if stems.len() == 2 {
+            break;
+        }
+    }
+    let joined = if stems.is_empty() { "複数ファイル".to_string() } else { stems.join(" と ") };
+    format!("{joined} を変更する")
+}
 fn marked_subject(line: &str) -> Option<String> {
     let (head, rest) = line.split_at_checked("subject:".len())?;
     if !head.eq_ignore_ascii_case("subject:") {

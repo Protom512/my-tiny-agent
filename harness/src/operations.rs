@@ -5,7 +5,7 @@ use harness_core::event::{ BaselineMeasured, BudgetSpent, CandidateMeasured, Can
 use harness_core::blob::BlobStore;
 use harness_core::hash;
 use harness_core::judge::{self, BaselineStats, Judgment};
-use harness_core::result::{GateStatus, Metric};
+use harness_core::result::{Direction, GateStatus, Metric};
 use harness_core::state::{ Candidate, CandidateStatus, CloseReason, FailedCheck, Generation, GenerationStatus,
     State, TransformClass, Verdict, };
 use harness_core::{Error, Result};
@@ -169,10 +169,26 @@ pub fn baseline(spec_path: &Path, lab_root: &Path) -> Result<u32> { let (spec, _
     measure_baseline(&spec, &lab, &mut state, epoch)?;
     close_when_budget_spent(spec_path, lab_root)?;
     Ok(epoch) }
+fn frontier_deviates(state: &State, metrics: &[Metric]) -> bool {
+    let Some(frontier) = state.frontier.as_deref().and_then(|id| state.candidates.get(id)) else { return false };
+    metrics.iter().any(|metric| {
+        let Some(reference) = frontier.metrics.iter().find(|base| base.name == metric.name) else { return false };
+        if reference.value <= 0.0 { return false; }
+        match metric.direction {
+            Direction::Lower => metric.value > reference.value * 2.0,
+            Direction::Higher => metric.value < reference.value / 2.0,
+        }
+    })
+}
 fn measure_baseline(spec: &Spec, lab: &Lab, state: &mut State, epoch: u32) -> Result<()> { require_clean_work(lab)?;
     let blobs = lab.blobs();
     let started = std::time::Instant::now();
-    let outcome = measure::baseline(spec, &lab.work(), &blobs)?;
+    let mut outcome = measure::baseline(spec, &lab.work(), &blobs)?;
+    if let BaselineOutcome::Measured(measured) = &outcome {
+        if frontier_deviates(state, &measured.metrics) {
+            narrate(format!("baseline epoch {epoch} deviates from the frontier; re-measuring once"));
+            if let BaselineOutcome::Measured(again) = measure::baseline(spec, &lab.work(), &blobs)? {
+                outcome = BaselineOutcome::Measured(again); } } }
     charge(lab, state, started.elapsed().as_secs_f64())?;
     match outcome { BaselineOutcome::Measured(measured) => { let generation = open_generation(state)?.id.clone();
             lab.append(                 state,                 Event::with_generation(
@@ -302,9 +318,12 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
         if let Some(message) =
             refusal(&run, proposer.timeout_sec, &work, &parent, &snapshot, &generation.scope.universe)?
         { return Err(ProposeError::Refused(message)); }
-        let subject = crate::worker::subject_from_file(&subject_file)
+        let mut subject = crate::worker::subject_from_file(&subject_file)
             .unwrap_or_else(|| crate::worker::commit_subject(&run.stdout, &candidate));
-        crate::rules::check_subject(&subject).map_err(|error| ProposeError::Refused(error.to_string()))?;
+        if let Err(error) = crate::rules::check_subject(&subject) {
+            narrate(format!("subject {subject:?} rejected ({error}); repairing from stdout or diff"));
+            subject = crate::worker::diff_subject(&work, &parent, &run.stdout, &candidate);
+            crate::rules::check_subject(&subject).map_err(|error| ProposeError::Refused(error.to_string()))?; }
         let commit = git::commit_all_as(&work, &subject)?
             .ok_or_else(|| ProposeError::Refused("worker left no changes".into()))?;
         let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false, true)?;
@@ -796,6 +815,49 @@ mod tests {
     use crate::git;
     use harness_core::state::{Budget, Scope};
     use std::fs;
+
+    fn frontier_with(value: f64) -> State {
+        let mut state = State::default();
+        state.frontier = Some("cand-1".into());
+        state.candidates.insert(
+            "cand-1".into(),
+            Candidate {
+                id: "cand-1".into(),
+                generation: "g1".into(),
+                commit: "c".into(),
+                parent: None,
+                revises: None,
+                status: CandidateStatus::Keep,
+                metrics: vec![Metric { name: "ns".into(), value, unit: None, direction: Direction::Lower }],
+                gate: None,
+                baseline_epoch: None,
+                seq: 0,
+                failed_checks: vec![],
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn frontier_deviates_flags_a_far_slower_reading() {
+        let state = frontier_with(80_000.0);
+        let metrics = vec![Metric { name: "ns".into(), value: 396_724.0, unit: None, direction: Direction::Lower }];
+        assert!(frontier_deviates(&state, &metrics));
+    }
+
+    #[test]
+    fn frontier_deviates_accepts_a_consistent_reading() {
+        let state = frontier_with(80_000.0);
+        let metrics = vec![Metric { name: "ns".into(), value: 81_478.0, unit: None, direction: Direction::Lower }];
+        assert!(!frontier_deviates(&state, &metrics));
+    }
+
+    #[test]
+    fn frontier_deviates_ignores_unknown_metrics() {
+        let state = frontier_with(80_000.0);
+        let metrics = vec![Metric { name: "other".into(), value: 9_999_999.0, unit: None, direction: Direction::Lower }];
+        assert!(!frontier_deviates(&state, &metrics));
+    }
 
     fn temp_dir() -> std::path::PathBuf {
         std::env::temp_dir().join(format!("harness-ops-{}", Uuid::new_v4()))
