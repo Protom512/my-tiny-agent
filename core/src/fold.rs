@@ -103,7 +103,8 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
         EventBody::RetroFailed(payload) => { if let Some(id) = event.generation.as_deref() {
             if let Some(generation) = state.generations.get_mut(id) {
                 generation.retro_failed = Some(payload.reason.clone()); } } }
-        EventBody::WorkerUsage(_) => {} }
+        EventBody::WorkerUsage(_) => {}
+        EventBody::PromoteBlocked(_) => {} }
     Ok(()) }
 fn open_generation<'a>(state: &'a State, event: &Event) -> crate::Result<&'a Generation> { let id =
         event.generation.as_deref().ok_or_else(|| crate::Error::State("event has no generation".into()))?;

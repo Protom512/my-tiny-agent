@@ -13,8 +13,9 @@ const USAGE: &str = "usage: harness <command> [options]
 commands a person needs:
   setup
         make the sandbox user and its offline firewall rule ready
-  start --subject <repo> --request <file> --out <dir> [--agent <agent.json>] [--approve]
-        draft a lab for the request and prove the draft on the subject
+  start --subject <repo> --request <file> --out <dir> [--agent <agent.json>] [--approve] [--auto-promote]
+        draft a lab for the request and prove the draft on the subject; --auto-promote
+        lets the runner land every keep on the subject by itself
   run <lab> [--runs N] [--wait S] [--task <file>]
         propose candidates until a stop rule applies
   status [<lab>] [--parent <dir>] [--json]
@@ -78,6 +79,9 @@ macro_rules! lab { ($args:expr, $name:expr, $values:expr, $flags:expr) => {
         match lab_command($args, $name, $values, $flags) {
             Ok(both) => both,             Err(code) => return Ok(code),         } }; }
 fn spec_of(lab: &str) -> PathBuf { Path::new(lab).join("spec.json") }
+fn auto_promote_subject(lab: &str) -> Option<PathBuf> {
+    std::fs::read_to_string(crate::lab::Lab::new(lab).auto_promote()).ok()
+        .map(|text| text.trim().to_string()).filter(|text| !text.is_empty()).map(PathBuf::from) }
 fn task_of(parsed: &Parsed, lab: &str) -> Result<PathBuf, String> { match parsed.value("--task") {
         Some(task) => Ok(PathBuf::from(task)),         None => { let fallback = Path::new(lab).join("task.md");
             if fallback.is_file() { Ok(fallback) } else {
@@ -153,8 +157,9 @@ pub fn run_command(args: &[String]) -> HResult<ExitCode> {
     lab_of(&lab)?;
     let _run_lock = run_lock(&lab)?;
     let _alive = operations::run_guard(Path::new(&lab))?;
+    let auto_promote = auto_promote_subject(&lab);
     let outcome = operations::loop_propose(         &spec_of(&lab),         Path::new(&lab),         &task,
-        runs.map(|count| count as usize),         wait.unwrap_or(0),     )?;
+        runs.map(|count| count as usize),         wait.unwrap_or(0),         auto_promote.as_deref(),     )?;
     let stopped = match outcome.stopped { LoopStop::Closed => "closed", LoopStop::Budget => "budget",
         LoopStop::Runs => "runs", };
     report::write_state(Path::new(&lab))?;
@@ -341,6 +346,22 @@ mod tests {
             parse_args(&args(&["a-lab-that-does-not-exist"]), &["--runs", "--wait", "--task"], &[]).unwrap();
         let message = task_of(&parsed, "a-lab-that-does-not-exist").unwrap_err();
         assert!(message.contains("--task"), "{message}");
+    }
+
+    #[test]
+    fn run_reads_the_auto_promote_marker() {
+        let root = std::env::temp_dir().join(format!("harness-cli-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        assert_eq!(auto_promote_subject(lab.to_str().unwrap()), None);
+        let subject = root.join("subject");
+        let marker = lab.join("auto-promote");
+        std::fs::write(&marker, format!("{}\n", subject.display())).unwrap();
+        assert_eq!(auto_promote_subject(lab.to_str().unwrap()), Some(subject));
+        std::fs::write(&marker, "   \n").unwrap();
+        assert_eq!(auto_promote_subject(lab.to_str().unwrap()), None);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

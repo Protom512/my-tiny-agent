@@ -485,6 +485,7 @@ fn event_line(event: &Event) -> String {
         EventBody::BudgetSpent(payload) => format!("budget_spent {:.1}s", payload.seconds),
         EventBody::ScopeChanged(payload) => format!("scope_changed {}", payload.scope.current.join(",")),
         EventBody::ProposalRefused(payload) => format!("proposal_refused {}", payload.reason),
+        EventBody::PromoteBlocked(payload) => format!("promote_blocked {} {}", payload.id, payload.reason),
         EventBody::RetroFailed(payload) => format!("retro_failed {}", payload.reason),
         EventBody::WorkerUsage(payload) => format!("worker_usage in {} out {} context {}",
             payload.tokens_in, payload.tokens_out, payload.context),

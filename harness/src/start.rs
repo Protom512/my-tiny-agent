@@ -18,7 +18,7 @@ struct Verification { base: f64,     measured: BaselineMeasurement,     gate: Ga
 #[derive(Deserialize)]
 struct GateFile { gate: GateResult, }
 pub fn command(args: &[String]) -> Result<ExitCode> {
-    let parsed = match parse_args(args, &["--subject", "--request", "--out", "--agent"], &["--approve"]) {
+    let parsed = match parse_args(args, &["--subject", "--request", "--out", "--agent"], &["--approve", "--auto-promote"]) {
         Ok(parsed) => parsed,         Err(message) => return Ok(usage_error(&message)),     };
     let subject = match parsed.value("--subject") { Some(subject) => PathBuf::from(subject),
         None => return Ok(usage_error("harness start needs --subject <repo>")), };
@@ -37,6 +37,7 @@ fn runner_reason(error: &Error) -> String {
 fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: &Path) -> Result<ExitCode> {
     let agent_path = parsed.value("--agent").map(PathBuf::from);
     let approve = parsed.given("--approve");
+    let auto_promote = parsed.given("--auto-promote");
     let request = std::fs::read_to_string(request_path).map_err(|error| { Error::Runner(format!(
             "request file {} is missing (missing.txt, {error})", request_path.display() )) })?;
     let head = match git::head(&subject) { Ok(head) => head,         Err(_) => { return Err(Error::Runner(format!(
@@ -84,6 +85,7 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
     if !reused { spec.objective.reps = requested.max(3); }
     let proven = prove(&mut spec, &subject, &head, &out).map_err(Error::Runner)?;
     if !reused { write_reps(&out.join("spec.json"), spec.objective.reps)?; }
+    record_auto_promote(&out, auto_promote, &subject)?;
     if approve {
         operations::init(&out.join("spec.json"), &out, &subject, Some((proven.measured, spec.objective.reps)))?;
     }
@@ -101,7 +103,7 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
         format!("the editable scope of the draft: {scope:?}"), ];
     let report = serde_json::json!({ "lab": out.display().to_string(),
         "metric": { "name": spec.objective.metric, "baseValue": proven.base, "reps": requested },
-        "gate": proven.gate, "files": files, "agent": agent_summary, "needsApproval": needs, });
+        "gate": proven.gate, "files": files, "agent": agent_summary, "autoPromote": auto_promote, "needsApproval": needs, });
     print_json(&report)?;
     log::info!( "drafted {} for {} at {}; the base {} is {}; the gate passed on the base and refused mutant.patch{}",
         out.display(), subject.display(), head, spec.objective.metric, proven.base,
@@ -215,6 +217,102 @@ fn ignored(subject: &Path, out: &Path) -> bool { let path = out.to_string_lossy(
     crate::job::silent(&mut Command::new("git")) .arg("-C") .arg(subject) .arg("check-ignore") .arg("--quiet") .arg(format!("{path}/"))
         .output() .map(|output| output.status.code() == Some(0)) .unwrap_or(false) }
 fn canon(path: &Path) -> String { path.canonicalize().unwrap_or_else(|_| path.into()).display().to_string() }
+fn record_auto_promote(out: &Path, enabled: bool, subject: &Path) -> Result<()> {
+    let marker = out.join("auto-promote");
+    if !enabled {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()), }
+        return Ok(()); }
+    std::fs::write(&marker, format!("{}\n", canon(subject)))
+        .map_err(|error| Error::Runner(format!("cannot write {}: {error}", marker.display())))?;
+    Ok(()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ORACLE: &str = "@echo off\r\ncopy /Y result.json \"%LAB_RESULT_FILE%\" >nul\r\n";
+    const GATE: &str = concat!(
+        "@echo off\r\n",
+        "if exist broken (\r\n",
+        "  echo {\"schemaVersion\":1,\"gate\":{\"status\":\"fail\",\"failures\":[\"broken marker present\"]}} > \"%LAB_RESULT_FILE%\"\r\n",
+        "  exit /b 0\r\n",
+        ")\r\n",
+        "echo {\"schemaVersion\":1,\"gate\":{\"status\":\"pass\",\"failures\":[]}} > \"%LAB_RESULT_FILE%\"\r\n",
+        "exit /b 0\r\n"
+    );
+
+    fn draft_subject(root: &Path) -> String {
+        let subject = root.join("subject");
+        std::fs::create_dir_all(&subject).unwrap();
+        git::run(&subject, &["init", "--quiet"]).unwrap();
+        git::run(&subject, &["config", "user.email", "harness@example.invalid"]).unwrap();
+        git::run(&subject, &["config", "user.name", "harness"]).unwrap();
+        std::fs::write(subject.join("result.json"),
+            r#"{"schemaVersion":1,"metrics":[{"name":"ms","value":100.0,"direction":"lower"}]}"#).unwrap();
+        std::fs::write(subject.join("oracle.cmd"), ORACLE).unwrap();
+        std::fs::write(subject.join("gate.cmd"), GATE).unwrap();
+        std::fs::write(subject.join(".gitattributes"), "*.cmd text eol=crlf\n").unwrap();
+        git::run(&subject, &["add", "."]).unwrap();
+        git::run(&subject, &["commit", "--quiet", "-m", "base"]).unwrap();
+        git::head(&subject).unwrap()
+    }
+
+    fn draft_lab(out: &Path, base: &str) {
+        std::fs::create_dir_all(out).unwrap();
+        let spec = serde_json::json!({
+            "schemaVersion": 1,
+            "generation": {
+                "class": "tune",
+                "baseCommit": base,
+                "budget": { "maxIterations": 10, "maxSeconds": 60, "maxTokens": 1000, "revisionCap": 2 },
+                "scope": { "universe": ["result.json", "broken"], "current": ["result.json"] }
+            },
+            "objective": { "metric": "ms", "direction": "lower", "reps": 3, "minEffect": 0.02,
+                "maxRelativeSpread": 0.1 },
+            "oracle": { "command": ["cmd", "/D", "/Q", "/C", "oracle.cmd"], "timeoutSec": 10,
+                "network": "offline", "modelState": "unloaded" },
+            "gate": { "command": ["cmd", "/D", "/Q", "/C", "gate.cmd"], "timeoutSec": 10 }
+        });
+        std::fs::write(out.join("spec.json"), serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
+        std::fs::write(out.join("task.md"),
+            "Make it fast.\n\nDo not commit and do not stage anything. You may edit only result.json.\n").unwrap();
+        std::fs::write(out.join("mutant.patch"),
+            "diff --git a/broken b/broken\nnew file mode 100644\n--- /dev/null\n+++ b/broken\n@@ -0,0 +1 @@\n+x\n").unwrap();
+    }
+
+    fn start_args(root: &Path, subject: &Path, out: &Path, flag: bool) -> Vec<String> {
+        std::fs::write(root.join("request.txt"), "make the page faster\n").unwrap();
+        let mut list = vec![
+            "--subject".to_string(), subject.display().to_string(),
+            "--request".to_string(), root.join("request.txt").display().to_string(),
+            "--out".to_string(), out.display().to_string(), ];
+        if flag { list.push("--auto-promote".to_string()); }
+        list }
+
+    #[test]
+    fn auto_promote_flag_records_the_subject_for_the_runner() {
+        let root = std::env::temp_dir().join(format!("harness-start-auto-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let subject = root.join("subject");
+        let base = draft_subject(&root);
+        let out = root.join("out");
+        draft_lab(&out, &base);
+
+        let outcome = command(&start_args(&root, &subject, &out, true)).unwrap();
+        assert_eq!(outcome, ExitCode::SUCCESS);
+        let marker = out.join("auto-promote");
+        assert_eq!(std::fs::read_to_string(&marker).unwrap(), format!("{}\n", canon(&subject)));
+
+        let outcome = command(&start_args(&root, &subject, &out, false)).unwrap();
+        assert_eq!(outcome, ExitCode::SUCCESS);
+        assert!(!marker.exists());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+}
 fn prompt(subject: &Path, head: &str, out: &Path, request: &str) -> Result<String> { let mut prompt = format!(
         "You are a drafting agent. Write into your working directory {} the files \
          spec.json, task.md, oracle.py, gate.py, and mutant.patch.\n\n",

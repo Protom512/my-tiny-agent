@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 use harness_core::event::{ BaselineMeasured, BudgetSpent, CandidateMeasured, CandidateProposed, CandidateVerdict, Event, EventBody,
-    GenerationClosed, GenerationOpened, ProposalRefused, RetroFailed, };
+    GenerationClosed, GenerationOpened, PromoteBlocked, ProposalRefused, RetroFailed, };
 use harness_core::blob::BlobStore;
 use harness_core::hash;
 use harness_core::judge::{self, BaselineStats, Judgment};
@@ -351,7 +351,8 @@ pub fn run_guard(lab_root: &Path) -> Result<RunGuard> {
 #[derive(Debug)]
 pub struct LoopRun {    pub generation: Option<String>,     pub stopped: rules::LoopStop,     pub runs: usize,
     pub results: Vec<serde_json::Value>,    pub closed: Option<CloseReason>, }
-pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: Option<usize>, wait_sec: u64) -> Result<LoopRun> {
+pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: Option<usize>, wait_sec: u64,
+    auto_promote: Option<&Path>) -> Result<LoopRun> {
     if !task.exists() { return Err(Error::Runner(format!("task file {} does not exist", task.display()))); }
     let lab = Lab::new(lab_root);
     let mut watch = lab.state().ok().and_then(|state| state.current_generation.clone())
@@ -375,6 +376,8 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
             break; }
         match resume(spec_path, lab_root) { Ok(Some(proposal)) => { results.push(proposal_json(&proposal));
                 runs += 1;
+                if proposal.verdict == Verdict::Keep { if let Some(subject) = auto_promote {
+                    attempt_auto_promote(spec_path, lab_root, subject, &proposal.candidate); } }
                 continue; }
             Ok(None) => {}
             Err(_) if crate::interrupt::closed() => { closed = Some(CloseReason::Human);
@@ -400,7 +403,9 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
             break; }
         narrate(format!("run {}: proposing a candidate", runs + 1));
         match propose(spec_path, lab_root, Some(task)) { Ok(proposal) => { results.push(proposal_json(&proposal));
-                runs += 1; }
+                runs += 1;
+                if proposal.verdict == Verdict::Keep { if let Some(subject) = auto_promote {
+                    attempt_auto_promote(spec_path, lab_root, subject, &proposal.candidate); } } }
             Err(ProposeError::Refused(message)) => { results.push(serde_json::json!({ "refusal": message }));
                 runs += 1;
                 watch = None;
@@ -429,6 +434,19 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
     drop(watch);
     Ok(LoopRun { generation: generation_id, stopped: stopped.expect("the loop always records a stop"),
         runs,         results,         closed,     }) }
+fn attempt_auto_promote(spec_path: &Path, lab_root: &Path, subject: &Path, candidate: &str) {
+    let lab = Lab::new(lab_root);
+    match try_promote(spec_path, lab_root, subject, true) {
+        Ok(PromoteOutcome::Promoted(commit)) => {
+            log::info!("auto-promote: the keep {candidate} landed on the subject at {commit}"); }
+        Ok(PromoteOutcome::Blocked(reason)) => record_promote_blocked(&lab, candidate, &reason),
+        Err(error) => record_promote_blocked(&lab, candidate, &error.to_string()), } }
+fn record_promote_blocked(lab: &Lab, candidate: &str, reason: &str) {
+    log::warn!("auto-promote blocked for {candidate}: {reason}");
+    let Ok(mut state) = lab.state() else { return };
+    if let Ok(event) = Event::with_generation(state.current_generation.clone(),
+        EventBody::PromoteBlocked(PromoteBlocked { id: candidate.to_string(), reason: reason.to_string() })) {
+        let _ = lab.append(&mut state, event); } }
 fn succeeds_from_keep(state: &State) -> bool {
     state.current_generation.is_none() && loop_generation(state).is_some_and(|generation| {
         generation.close_reason == Some(CloseReason::Budget)
@@ -621,9 +639,15 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
     charge(lab, state, verdict_at.elapsed().as_secs_f64())?;
     let closed = close_if_stopped(lab, state, &spec.objective)?;
     Ok(Evaluation { candidate, verdict, reason, closed }) }
+#[derive(Debug)]
+pub enum PromoteOutcome { Promoted(String), Blocked(String) }
 pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimize: bool) -> Result<String> {
+    match try_promote(spec_path, lab_root, subject, approve_optimize)? {
+        PromoteOutcome::Promoted(commit) => Ok(commit),
+        PromoteOutcome::Blocked(reason) => Err(Error::Runner(reason)), } }
+pub fn try_promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimize: bool) -> Result<PromoteOutcome> {
     let (spec, _) = Spec::load(spec_path)?;
-    if spec.oracle.network == Network::Open { return Err(Error::Runner(
+    if spec.oracle.network == Network::Open { return Ok(PromoteOutcome::Blocked(
             "open generations do not promote; run the oracle offline or enforced (harness-design.md 8.4)"
                 .into(),         )); }
     let lab = Lab::new(lab_root);
@@ -634,7 +658,7 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
             .map(|generation| (generation.opened_at.clone(), candidate.seq, candidate.id.clone(),
                 candidate.metrics.iter().find(|metric| metric.name == spec.objective.metric).map(|metric| metric.value))))
         .collect();
-    if keeps.is_empty() { return Err(Error::Runner("there is no keep candidate to promote".into())); }
+    if keeps.is_empty() { return Ok(PromoteOutcome::Blocked("there is no keep candidate to promote".into())); }
     keeps.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
     let newest = keeps.last().cloned().unwrap();
     let id = match spec.objective.direction { harness_core::result::Direction::Lower =>
@@ -652,25 +676,26 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
     let code = if was_open { lab.work() } else { lab.archive(&generation.id).join("code") };
     match generation.class { TransformClass::Tune => {}
         TransformClass::Optimize if approve_optimize => {}
-        TransformClass::Optimize => { return Err(Error::Runner("optimize promotion needs human approval".into())); }
-        TransformClass::Explore => { return Err(Error::Runner("explore candidates are memo-only".into())); } }
-    if !git::modified_tracked(subject)?.is_empty() { return Err(Error::Runner(
+        TransformClass::Optimize => { return Ok(PromoteOutcome::Blocked("optimize promotion needs human approval".into())); }
+        TransformClass::Explore => { return Ok(PromoteOutcome::Blocked("explore candidates are memo-only".into())); } }
+    if !git::modified_tracked(subject)?.is_empty() { return Ok(PromoteOutcome::Blocked(
         "subject has modified tracked files; commit or stash them, the ff-only merge refuses to overwrite them".into(), )); }
     let head = git::head(subject)?;
     let ancestor = git::is_ancestor(&code, &head, &candidate.commit).unwrap_or(false);
-    if !ancestor { return Err(Error::Runner(format!(
+    if !ancestor { return Ok(PromoteOutcome::Blocked(format!(
             "subject is at {head}; the keep {} must sit on it or ahead of it", candidate.commit ))); }
-    if !code.exists() { return Err(Error::Runner(format!(
+    if !code.exists() { return Ok(PromoteOutcome::Blocked(format!(
             "{} holds no code to re-measure; the generation cannot promote", code.display() ))); }
-    if was_open { require_clean_work(&lab)?; }
+    if was_open { if let Err(error) = require_clean_work(&lab) {
+        return Ok(PromoteOutcome::Blocked(error.to_string())); } }
     else if !git::is_clean(&code)? {
-        return Err(Error::Runner("the archived code has uncommitted changes".into())); }
+        return Ok(PromoteOutcome::Blocked("the archived code has uncommitted changes".into())); }
     let promotion_at = std::time::Instant::now();
     log::info!("promote: measuring the keep {} again", candidate.id);
     let outcome = measure::measure(&spec, &code, &lab.blobs())?;
     if was_open { charge(&lab, &mut state, promotion_at.elapsed().as_secs_f64())?; }
     match outcome { Outcome::Measured(measured) => { if measured.result.gate.status != GateStatus::Pass {
-                return Err(Error::Runner("promotion gate failed; candidate returned to the lab".into())); }
+                return Ok(PromoteOutcome::Blocked("promotion gate failed; candidate returned to the lab".into())); }
             let (_, baseline) = baseline_stats(&generation, &spec)?;
             let value = objective_value(&measured.result.metrics, &spec.objective.metric)?;
             let verdict = judge::decide(                 baseline,                 value,
@@ -678,19 +703,19 @@ pub fn promote(spec_path: &Path, lab_root: &Path, subject: &Path, approve_optimi
                     reps: spec.objective.reps,                     min_effect: spec.objective.min_effect,
                     max_relative_spread: spec.objective.max_relative_spread,
                     target: spec.objective.target,                 },             );
-            if verdict != Verdict::Keep { return Err(Error::Runner(
+            if verdict != Verdict::Keep { return Ok(PromoteOutcome::Blocked(
                     "candidate no longer clears the objective; promotion stopped".into(), )); } }
         Outcome::Crash { reason, .. } => {
-            return Err(Error::Runner(format!("promotion measurement crashed: {reason}"))); }
+            return Ok(PromoteOutcome::Blocked(format!("promotion measurement crashed: {reason}"))); }
         Outcome::Invalid { reason, .. } => {
-            return Err(Error::Runner(format!("promotion measurement invalid: {reason}"))); } }
+            return Ok(PromoteOutcome::Blocked(format!("promotion measurement invalid: {reason}"))); } }
     log::info!("promote: landing the keep {} on the subject", candidate.id);
     git::fetch_from(subject, &code, &candidate.commit)?;
     git::run(subject, &["merge", "--quiet", "--ff-only", "FETCH_HEAD"])?;
     let promoted = git::head(subject)?;
     if was_open && state.frontier.as_deref() == Some(candidate.id.as_str()) {
         close(&lab, &mut state, &generation.id, CloseReason::Promoted)?; }
-    Ok(promoted) }
+    Ok(PromoteOutcome::Promoted(promoted)) }
 pub fn landed(lab_root: &Path, subject: &Path) -> Result<Option<bool>> {
     let lab = Lab::new(lab_root);
     git::require_repo_root(subject)?;
@@ -1998,20 +2023,20 @@ mod tests {
         fs::write(&task, "Make it fast.\n").unwrap();
 
         let fresh = root.join("fresh-lab");
-        let run = loop_propose(&spec_path, &fresh, &task, None, 0).unwrap();
+        let run = loop_propose(&spec_path, &fresh, &task, None, 0, None).unwrap();
         assert_eq!((run.stopped, run.runs), (rules::LoopStop::Closed, 0));
         assert!(run.generation.is_none() && run.results.is_empty() && run.closed.is_none());
 
         let opened = init(&spec_path, &lab, &subject, None).unwrap();
         close_generation(&lab).unwrap();
-        let run = loop_propose(&spec_path, &lab, &task, None, 0).unwrap();
+        let run = loop_propose(&spec_path, &lab, &task, None, 0, None).unwrap();
         assert_eq!(run.generation.as_deref(), Some(opened.generation.as_str()));
         assert_eq!((run.stopped, run.runs), (rules::LoopStop::Closed, 0));
         assert!(run.results.is_empty());
         assert_eq!(run.closed, Some(CloseReason::Human));
 
         let missing = root.join("no-such-task.md");
-        let error = loop_propose(&spec_path, &lab, &missing, None, 0).unwrap_err().to_string();
+        let error = loop_propose(&spec_path, &lab, &missing, None, 0, None).unwrap_err().to_string();
         assert!(error.contains(missing.display().to_string().as_str()), "{error}");
 
         fs::remove_dir_all(root).unwrap();
@@ -2032,7 +2057,7 @@ mod tests {
         let task = root.join("task.md");
         fs::write(&task, "Make it fast.\n").unwrap();
 
-        let run = loop_propose(&spec_path, &lab, &task, Some(2), 0).unwrap();
+        let run = loop_propose(&spec_path, &lab, &task, Some(2), 0, None).unwrap();
         assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 2));
         assert_eq!(run.closed, None);
         assert_eq!(run.results.len(), 2);
@@ -2071,7 +2096,7 @@ mod tests {
         let task = root.join("task.md");
         fs::write(&task, "Make it fast.\n").unwrap();
 
-        let run = loop_propose(&spec_path, &lab, &task, Some(2), 0).unwrap();
+        let run = loop_propose(&spec_path, &lab, &task, Some(2), 0, None).unwrap();
         assert_eq!(run.generation.as_deref(), Some(opened.generation.as_str()));
         assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 2));
         assert_eq!(run.closed, None);
@@ -2091,6 +2116,98 @@ mod tests {
     }
 
     #[test]
+    fn auto_promote_lands_the_keep_on_the_subject() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
+        let task = root.join("task.md");
+        fs::write(&task, "Make it fast.\n").unwrap();
+
+        let run = loop_propose(&spec_path, &lab, &task, Some(1), 0, Some(&subject)).unwrap();
+        assert_eq!(run.results[0]["verdict"], "keep");
+        let candidate = run.results[0]["candidate"].as_str().unwrap().to_string();
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Closed, 1));
+        assert_eq!(run.closed, Some(CloseReason::Promoted));
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert!(state.current_generation.is_none());
+        assert_eq!(state.generations[&opened.generation].close_reason, Some(CloseReason::Promoted));
+        assert_eq!(state.candidates[&candidate].status, CandidateStatus::Keep);
+        assert_eq!(state.frontier.as_deref(), Some(candidate.as_str()));
+        assert_eq!(git::head(&subject).unwrap(), state.candidates[&candidate].commit);
+        assert_ne!(git::head(&subject).unwrap(), base);
+        let events = harness_core::log::load(&lab.events()).unwrap();
+        assert!(events.iter().all(|event| !matches!(event.body, EventBody::PromoteBlocked(_))));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn auto_promote_blocked_by_a_moved_subject_keeps_the_loop_running() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
+        let task = root.join("task.md");
+        fs::write(&task, "Make it fast.\n").unwrap();
+        fs::write(subject.join("result.json"), improved(90.0)).unwrap();
+        let advanced = git::commit_all(&subject, "advance outside the loop").unwrap().unwrap();
+
+        let run = loop_propose(&spec_path, &lab, &task, Some(1), 0, Some(&subject)).unwrap();
+        assert_eq!(run.results[0]["verdict"], "keep");
+        let candidate = run.results[0]["candidate"].as_str().unwrap().to_string();
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 1));
+        assert_eq!(run.closed, None);
+        assert_eq!(git::head(&subject).unwrap(), advanced);
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
+        assert_eq!(state.candidates[&candidate].status, CandidateStatus::Keep);
+        let events = harness_core::log::load(&lab.events()).unwrap();
+        let blocked: Vec<_> = events.iter().filter_map(|event| match &event.body {
+            EventBody::PromoteBlocked(payload) => Some((event.generation.clone(), payload)), _ => None }).collect();
+        assert_eq!(blocked.len(), 1);
+        assert_eq!(blocked[0].0.as_deref(), Some(opened.generation.as_str()));
+        assert_eq!(blocked[0].1.id, candidate);
+        assert!(blocked[0].1.reason.contains("must sit on it or ahead of it"), "{}", blocked[0].1.reason);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn without_auto_promote_the_keep_stays_parked() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        let opened = init(&spec_path, &lab, &subject, None).unwrap();
+        let task = root.join("task.md");
+        fs::write(&task, "Make it fast.\n").unwrap();
+
+        let run = loop_propose(&spec_path, &lab, &task, Some(1), 0, None).unwrap();
+        assert_eq!(run.results[0]["verdict"], "keep");
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 1));
+        assert_eq!(run.closed, None);
+        assert_eq!(git::head(&subject).unwrap(), base);
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some(opened.generation.as_str()));
+        let events = harness_core::log::load(&lab.events()).unwrap();
+        assert!(events.iter().all(|event| !matches!(event.body, EventBody::PromoteBlocked(_))));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn loop_keeps_proposing_past_the_refusals_and_stops_at_the_run_limit() {
         let root = temp_dir();
         let subject = root.join("subject");
@@ -2103,13 +2220,13 @@ mod tests {
         write_proposer_spec(&spec_path, &base, "fail", 30);
         init(&spec_path, &lab, &subject, None).unwrap();
 
-        let run = loop_propose(&spec_path, &lab, &task, Some(3), 0).unwrap();
+        let run = loop_propose(&spec_path, &lab, &task, Some(3), 0, None).unwrap();
         assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 3));
         assert_eq!(run.results.len(), 3);
         assert!(run.results.iter().all(|result| result.get("refusal").is_some()));
         assert!(Lab::new(&lab).state().unwrap().candidates.is_empty());
 
-        let run = loop_propose(&spec_path, &lab, &task, Some(2), 0).unwrap();
+        let run = loop_propose(&spec_path, &lab, &task, Some(2), 0, None).unwrap();
         assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 2));
         assert_eq!(run.results.len(), 2);
         assert!(run.results.iter().all(|result| result.get("refusal").is_some()));
@@ -2134,7 +2251,7 @@ mod tests {
         fs::write(&task, "Make it fast.\n").unwrap();
         fs::write(Lab::new(&lab).work().join("stray.txt"), "dirty").unwrap();
 
-        let error = loop_propose(&spec_path, &lab, &task, None, 0).unwrap_err().to_string();
+        let error = loop_propose(&spec_path, &lab, &task, None, 0, None).unwrap_err().to_string();
         assert!(error.contains("uncommitted changes"), "{error}");
         assert!(Lab::new(&lab).state().unwrap().candidates.is_empty());
 
@@ -2166,7 +2283,7 @@ mod tests {
         init(&spec_path, &lab, &subject, None).unwrap();
         fs::write(&task, "Make it fast.\n").unwrap();
 
-        let error = loop_propose(&spec_path, &lab, &task, Some(2), 0).unwrap_err().to_string();
+        let error = loop_propose(&spec_path, &lab, &task, Some(2), 0, None).unwrap_err().to_string();
         assert!(error.contains(task.display().to_string().as_str()), "{error}");
         assert_eq!(Lab::new(&lab).state().unwrap().candidates.len(), 1);
 

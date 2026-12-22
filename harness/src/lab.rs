@@ -14,6 +14,7 @@ impl Lab {    pub fn new(root: impl Into<PathBuf>) -> Self { let root = root.int
     pub fn blobs(&self) -> BlobStore { BlobStore::new(self.root.join("blobs")) }
     pub fn archive(&self, generation: &str) -> PathBuf { self.root.join("archive").join(generation) }
     pub fn worker(&self, candidate: &str) -> PathBuf { self.root.join("worker").join(candidate) }
+    pub fn auto_promote(&self) -> PathBuf { self.root.join("auto-promote") }
     pub fn state(&self) -> Result<State> { let events = self.events();
         if !events.exists() { return Ok(State::default()); }
         harness_core::log::load_state(&events) }
