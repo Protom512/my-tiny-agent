@@ -1,4 +1,4 @@
-use std::io::{Stdout, Write};
+use std::io::Stdout;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::lab::Lab;
@@ -211,7 +211,7 @@ impl App {
         );
     }
 
-    fn drive(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<Option<String>> {
+    fn drive(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
         loop {
             terminal.draw(|frame| self.render(frame))?;
             if !crossterm::event::poll(Duration::from_millis(1000))? {
@@ -224,8 +224,14 @@ impl App {
             };
             match effect {
                 Effect::None => {}
-                Effect::Quit => return Ok(None),
-                Effect::Request(line) => return Ok(Some(line)),
+                Effect::Quit => return Ok(()),
+                Effect::Request(request) => {
+                    self.notice = match run_request(&self.labs_root, &self.subject, &request) {
+                        Ok(line) => line,
+                        Err(error) => error.to_string(),
+                    };
+                    self.reload();
+                }
                 Effect::Promote(_) | Effect::Close(_) => {
                     let outcome = perform(&effect, &self.labs_root, &self.subject);
                     self.notice = match &effect {
@@ -246,18 +252,133 @@ impl App {
     }
 }
 
+pub fn lab_subject(lab_root: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(lab_root.join("subject")).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+pub fn record_request(labs_root: &Path, request: &str) -> Result<PathBuf> {
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let harness_root = labs_root.parent().unwrap_or(labs_root);
+    let requests = harness_root.join("requests");
+    std::fs::create_dir_all(&requests)
+        .map_err(|error| Error::Runner(format!("cannot create {}: {error}", requests.display())))?;
+    let request_path = requests.join(format!("nl-{stamp}.txt"));
+    std::fs::write(&request_path, request)
+        .map_err(|error| Error::Runner(format!("cannot write {}: {error}", request_path.display())))?;
+    Ok(request_path)
+}
+
+fn harness_binary() -> PathBuf {
+    if let Some(value) = std::env::var_os("HARNESS_BIN") {
+        if !value.is_empty() {
+            return PathBuf::from(value);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if exe.file_stem().and_then(|stem| stem.to_str()) == Some("harness") {
+            return exe;
+        }
+        if let Some(dir) = exe.parent() {
+            for candidate_dir in [Some(dir), dir.parent()] {
+                let Some(candidate_dir) = candidate_dir else { continue };
+                for name in ["harness.exe", "harness"] {
+                    let candidate = candidate_dir.join(name);
+                    if candidate.is_file() {
+                        return candidate;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            for name in ["harness.exe", "harness.cmd", "harness.bat", "harness"] {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    if let Some(workspace) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        for profile in ["debug", "release"] {
+            for name in ["harness.exe", "harness"] {
+                let candidate = workspace.join("target").join(profile).join(name);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    PathBuf::from("harness")
+}
+
+pub fn run_request(labs_root: &Path, subject: &Path, request: &str) -> Result<String> {
+    let request_path = record_request(labs_root, request)?;
+    let label = request_path.file_stem().and_then(|stem| stem.to_str()).unwrap_or("nl");
+    let stamp = label.strip_prefix("nl-").unwrap_or(label);
+    let out = labs_root.join(format!("lab-auto-{stamp}"));
+    let subject_text = subject.display().to_string();
+    let request_text = request_path.display().to_string();
+    let out_text = out.display().to_string();
+    let mut command = std::process::Command::new(harness_binary());
+    command.args([
+        "start",
+        "--subject",
+        &subject_text,
+        "--request",
+        &request_text,
+        "--out",
+        &out_text,
+        "--approve",
+    ]);
+    let output = match crate::job::silent(&mut command).output() {
+        Ok(output) => output,
+        Err(error) => return Ok(format!("start failed: {error}")),
+    };
+    if output.status.success() {
+        return Ok(out
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| out.display().to_string()));
+    }
+    let recorded = std::fs::read_to_string(out.join(crate::overview::FAILURE_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value["reason"].as_str().map(str::to_string));
+    if let Some(reason) = recorded {
+        return Ok(reason);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let line = stderr.lines().rev().map(str::trim).find(|line| !line.is_empty());
+    match line {
+        Some(line) => Ok(line.to_string()),
+        None => Ok(format!("start exited with {}", output.status)),
+    }
+}
+
 pub fn perform(effect: &Effect, labs_root: &Path, subject: &Path) -> Result<()> {
     match effect {
         Effect::Promote(name) => {
-            let lab = Lab::new(labs_root.join(name));
-            crate::operations::promote(&lab.spec(), lab.root(), subject, true)?;
+            let root = labs_root.join(name);
+            let lab_subject_path = lab_subject(&root).ok_or_else(|| Error::Runner(format!(
+                "the lab {name} has no subject file recording its subject; initialize the lab again"
+            )))?;
+            let lab = Lab::new(&root);
+            crate::operations::promote(&lab.spec(), lab.root(), &lab_subject_path, true)?;
             Ok(())
         }
         Effect::Close(name) => {
             crate::operations::close_generation(&labs_root.join(name))?;
             Ok(())
         }
-        Effect::None | Effect::Quit | Effect::Request(_) => Ok(()),
+        Effect::Request(request) => {
+            run_request(labs_root, subject, request)?;
+            Ok(())
+        }
+        Effect::None | Effect::Quit => Ok(()),
     }
 }
 
@@ -271,42 +392,7 @@ pub fn run(labs_root: &Path, subject: &Path) -> Result<()> {
     crossterm::terminal::disable_raw_mode()?;
     crossterm::execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
-    match outcome? {
-        Some(request) => start_from_request(labs_root, subject, &request),
-        None => Ok(()),
-    }
-}
-
-fn start_from_request(labs_root: &Path, subject: &Path, request: &str) -> Result<()> {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let harness_root = labs_root.parent().unwrap_or(labs_root);
-    let requests = harness_root.join("requests");
-    std::fs::create_dir_all(&requests)
-        .map_err(|error| Error::Runner(format!("cannot create {}: {error}", requests.display())))?;
-    let request_path = requests.join(format!("nl-{stamp}.txt"));
-    std::fs::write(&request_path, request)
-        .map_err(|error| Error::Runner(format!("cannot write {}: {error}", request_path.display())))?;
-    let out = labs_root.join(format!("lab-auto-{stamp}"));
-    println!("starting a lab from the request at {} into {}", request_path.display(), out.display());
-    println!("the drafting agent runs in this terminal; leave it alone until it finishes\n");
-    std::io::stdout().flush().ok();
-    let subject_text = subject.display().to_string();
-    let out_text = out.display().to_string();
-    let request_text = request_path.display().to_string();
-    let outcome = crate::start::command(&[
-        "--subject".into(),
-        subject_text,
-        "--request".into(),
-        request_text,
-        "--out".into(),
-        out_text,
-        "--approve".into(),
-    ]);
-    match outcome {
-        Ok(_) => println!("\nthe lab is open at {}; run `harness tui` to watch it", out.display()),
-        Err(error) => println!("\nthe start failed: {error}\nrun `harness tui` to go back"),
-    }
-    Ok(())
+    outcome
 }
 
 fn detail(lab: &LabView) -> String {
@@ -673,12 +759,37 @@ mod tests {
     }
 
     #[test]
-    fn perform_request_and_quit_are_noops() {
+    fn perform_none_and_quit_are_noops() {
         let root = temp_root();
         assert!(perform(&Effect::None, &root, &root).is_ok());
         assert!(perform(&Effect::Quit, &root, &root).is_ok());
-        assert!(perform(&Effect::Request("x".into()), &root, &root).is_ok());
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn lab_subject_reads_the_recorded_path_and_promote_requires_it() {
+        let root = temp_root();
+        let labs = root.join(".harness").join("labs");
+        let lab = labs.join("alpha");
+        std::fs::create_dir_all(&lab).unwrap();
+        let error = perform(&Effect::Promote("alpha".into()), &labs, root.join("repo").as_path())
+            .unwrap_err();
+        assert!(error.to_string().contains("subject"), "{error}");
+        let subject = root.join("repo");
+        std::fs::write(lab.join("subject"), format!("{}\n", subject.display())).unwrap();
+        assert_eq!(lab_subject(&lab), Some(subject));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn record_request_writes_the_request_under_the_harness_requests() {
+        let root = temp_root();
+        let labs = root.join(".harness").join("labs");
+        std::fs::create_dir_all(&labs).unwrap();
+        let path = record_request(&labs, "fix the thing").unwrap();
+        assert_eq!(path.parent().unwrap(), root.join(".harness").join("requests"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fix the thing");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
