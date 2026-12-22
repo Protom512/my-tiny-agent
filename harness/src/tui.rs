@@ -271,11 +271,6 @@ pub fn record_request(labs_root: &Path, request: &str) -> Result<PathBuf> {
 }
 
 fn harness_binary() -> PathBuf {
-    if let Some(value) = std::env::var_os("HARNESS_BIN") {
-        if !value.is_empty() {
-            return PathBuf::from(value);
-        }
-    }
     if let Ok(exe) = std::env::current_exe() {
         if exe.file_stem().and_then(|stem| stem.to_str()) == Some("harness") {
             return exe;
