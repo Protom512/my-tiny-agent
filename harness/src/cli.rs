@@ -13,11 +13,14 @@ const USAGE: &str = "usage: harness <command> [options]
 commands a person needs:
   setup
         make the sandbox user and its offline firewall rule ready
-  start --subject <repo> --request <file> --out <dir> [--agent <agent.json>] [--approve] [--auto-promote]
+  start --subject <repo> --request <file> --out <dir> [--agent <agent.json>] [--approve] [--auto-promote] [--review-gate] [--review-agent <agent.json>]
         draft a lab for the request and prove the draft on the subject; --auto-promote
-        lets the runner land every keep on the subject by itself
+        lets the runner land every keep on the subject by itself; --review-gate
+        writes the reviewer into <lab>/review-gate (--review-agent picks the
+        reviewer JSON, otherwise the drafting agent reviews the keeps)
   run <lab> [--runs N] [--wait S] [--task <file>]
-        propose candidates until a stop rule applies
+        propose candidates until a stop rule applies; when <lab>/review-gate
+        is present, every keep is also judged by that reviewer
   status [<lab>] [--parent <dir>] [--json]
         with a lab: print the state of the lab as one JSON object;
         with no lab: list every lab under <parent>/.harness/labs (the current

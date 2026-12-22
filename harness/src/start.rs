@@ -18,7 +18,7 @@ struct Verification { base: f64,     measured: BaselineMeasurement,     gate: Ga
 #[derive(Deserialize)]
 struct GateFile { gate: GateResult, }
 pub fn command(args: &[String]) -> Result<ExitCode> {
-    let parsed = match parse_args(args, &["--subject", "--request", "--out", "--agent"], &["--approve", "--auto-promote"]) {
+    let parsed = match parse_args(args, &["--subject", "--request", "--out", "--agent", "--review-agent"], &["--approve", "--auto-promote", "--review-gate"]) {
         Ok(parsed) => parsed,         Err(message) => return Ok(usage_error(&message)),     };
     let subject = match parsed.value("--subject") { Some(subject) => PathBuf::from(subject),
         None => return Ok(usage_error("harness start needs --subject <repo>")), };
@@ -38,6 +38,8 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
     let agent_path = parsed.value("--agent").map(PathBuf::from);
     let approve = parsed.given("--approve");
     let auto_promote = parsed.given("--auto-promote");
+    let review_gate = parsed.given("--review-gate");
+    let review_agent = parsed.value("--review-agent").map(PathBuf::from);
     let request = std::fs::read_to_string(request_path).map_err(|error| { Error::Runner(format!(
             "request file {} is missing (missing.txt, {error})", request_path.display() )) })?;
     let head = match git::head(&subject) { Ok(head) => head,         Err(_) => { return Err(Error::Runner(format!(
@@ -82,6 +84,7 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
     let proven = prove(&mut spec, &subject, &head, &out).map_err(Error::Runner)?;
     if !reused { write_reps(&out.join("spec.json"), spec.objective.reps)?; }
     record_auto_promote(&out, auto_promote, &subject)?;
+    record_review_gate(&out, review_gate, review_agent.as_deref(), &spec)?;
     if approve {
         operations::init(&out.join("spec.json"), &out, &subject, Some((proven.measured, spec.objective.reps)))?;
     }
@@ -99,7 +102,8 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
         format!("the editable scope of the draft: {scope:?}"), ];
     let report = serde_json::json!({ "lab": out.display().to_string(),
         "metric": { "name": spec.objective.metric, "baseValue": proven.base, "reps": requested },
-        "gate": proven.gate, "files": files, "agent": agent_summary, "autoPromote": auto_promote, "needsApproval": needs, });
+        "gate": proven.gate, "files": files, "agent": agent_summary, "autoPromote": auto_promote,
+        "reviewGate": review_gate, "needsApproval": needs, });
     print_json(&report)?;
     log::info!( "drafted {} for {} at {}; the base {} is {}; the gate passed on the base and refused mutant.patch{}",
         out.display(), subject.display(), head, spec.objective.metric, proven.base,
@@ -236,6 +240,27 @@ fn record_auto_promote(out: &Path, enabled: bool, subject: &Path) -> Result<()> 
     std::fs::write(&marker, format!("{}\n", canon(subject)))
         .map_err(|error| Error::Runner(format!("cannot write {}: {error}", marker.display())))?;
     Ok(()) }
+fn record_review_gate(out: &Path, enabled: bool, agent: Option<&Path>, spec: &Spec) -> Result<()> {
+    let marker = out.join("review-gate");
+    if !enabled {
+        match std::fs::remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()), }
+        return Ok(()); }
+    let reviewer = match agent {
+        Some(agent) => { let bytes = std::fs::read(agent)
+                .map_err(|error| Error::Runner(format!("cannot read the agent file {}: {error}", agent.display())))?;
+            let reviewer: ProposerSpec = serde_json::from_slice(&bytes)
+                .map_err(|error| Error::Runner(format!("{} is not a proposer JSON: {error}", agent.display())))?;
+            reviewer.validate().map_err(|error| Error::Runner(format!("{} is not a usable reviewer: {error}", agent.display())))?;
+            reviewer }
+        None => spec.proposer()?.clone(), };
+    let text = serde_json::to_string(&reviewer)
+        .map_err(|error| Error::Runner(format!("cannot restate the reviewer JSON: {error}")))?;
+    std::fs::write(&marker, format!("{text}\n"))
+        .map_err(|error| Error::Runner(format!("cannot write {}: {error}", marker.display())))?;
+    Ok(()) }
 
 #[cfg(test)]
 mod tests {
@@ -282,7 +307,8 @@ mod tests {
                 "maxRelativeSpread": 0.1 },
             "oracle": { "command": ["cmd", "/D", "/Q", "/C", "oracle.cmd"], "timeoutSec": 10,
                 "network": "offline", "modelState": "unloaded" },
-            "gate": { "command": ["cmd", "/D", "/Q", "/C", "gate.cmd"], "timeoutSec": 10 }
+            "gate": { "command": ["cmd", "/D", "/Q", "/C", "gate.cmd"], "timeoutSec": 10 },
+            "proposer": { "command": ["pi", "-p", "--no-session"], "timeoutSec": 900 }
         });
         std::fs::write(out.join("spec.json"), serde_json::to_vec_pretty(&spec).unwrap()).unwrap();
         std::fs::write(out.join("task.md"),
@@ -315,6 +341,50 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&marker).unwrap(), format!("{}\n", canon(&subject)));
 
         let outcome = command(&start_args(&root, &subject, &out, false)).unwrap();
+        assert_eq!(outcome, ExitCode::SUCCESS);
+        assert!(!marker.exists());
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn review_args(root: &Path, subject: &Path, out: &Path, gate: bool, agent: Option<&Path>) -> Vec<String> {
+        std::fs::write(root.join("request.txt"), "make the page faster\n").unwrap();
+        let mut list = vec![
+            "--subject".to_string(), subject.display().to_string(),
+            "--request".to_string(), root.join("request.txt").display().to_string(),
+            "--out".to_string(), out.display().to_string(), ];
+        if gate { list.push("--review-gate".to_string()); }
+        if let Some(agent) = agent {
+            list.push("--review-agent".to_string());
+            list.push(agent.display().to_string()); }
+        list }
+
+    #[test]
+    fn review_gate_flag_records_the_reviewer_for_the_runner() {
+        let root = std::env::temp_dir().join(format!("harness-start-review-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let subject = root.join("subject");
+        let base = draft_subject(&root);
+        let out = root.join("out");
+        draft_lab(&out, &base);
+
+        let outcome = command(&review_args(&root, &subject, &out, true, None)).unwrap();
+        assert_eq!(outcome, ExitCode::SUCCESS);
+        let marker = out.join("review-gate");
+        let reviewer: ProposerSpec = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(reviewer.command, vec!["pi".to_string(), "-p".to_string(), "--no-session".to_string()]);
+
+        let agent = root.join("reviewer.json");
+        std::fs::write(&agent,
+            br#"{"command":["cmd","/D","/Q","/C","reviewer.cmd"],"timeoutSec":30}"#).unwrap();
+        let outcome = command(&review_args(&root, &subject, &out, true, Some(&agent))).unwrap();
+        assert_eq!(outcome, ExitCode::SUCCESS);
+        let reviewer: ProposerSpec = serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        assert_eq!(reviewer.command,
+            vec!["cmd".to_string(), "/D".to_string(), "/Q".to_string(), "/C".to_string(), "reviewer.cmd".to_string()]);
+        assert_eq!(reviewer.timeout_sec, 30);
+
+        let outcome = command(&review_args(&root, &subject, &out, false, None)).unwrap();
         assert_eq!(outcome, ExitCode::SUCCESS);
         assert!(!marker.exists());
 
