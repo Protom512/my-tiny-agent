@@ -68,7 +68,12 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
             candidate.gate = Some(payload.gate.clone());
             candidate.baseline_epoch = Some(payload.baseline_epoch);
             candidate.status = CandidateStatus::Measured; }
-        EventBody::BudgetSpent(payload) => { let generation = open_generation_mut(state, event)?;
+        EventBody::BudgetSpent(payload) => { let generation = match open_generation_mut(state, event) {
+                Ok(generation) => generation,
+                Err(_) => { let id = event.generation.as_deref()
+                        .ok_or_else(|| crate::Error::State("event has no generation".into()))?;
+                    state.generations.get_mut(id)
+                        .ok_or_else(|| crate::Error::State(format!("unknown generation {id}")))? } };
             generation.spent_seconds += payload.seconds; }
         EventBody::CandidateVerdict(payload) => { let generation = open_generation(state, event)?;
             let generation_id = event.generation.clone().expect("checked");
