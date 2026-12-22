@@ -222,7 +222,7 @@ pub fn evaluate(spec_path: &Path, lab_root: &Path, commit: Option<&str>) -> Resu
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
     let link = Link { parent: state.frontier.clone(), revises: None, base: generation.base_commit.clone() };
-    run_candidate(&spec, &lab, &mut state, commit, link, None, true, true) }
+    run_candidate(&spec, &lab, &mut state, commit, link, None, true, true, None) }
 pub fn revise(     spec_path: &Path,     lab_root: &Path,     commit: Option<&str>,     revises: Option<&str>,
 ) -> Result<Evaluation> { let (spec, _) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
@@ -238,7 +238,7 @@ pub fn revise(     spec_path: &Path,     lab_root: &Path,     commit: Option<&st
             "candidate {} is not awaiting a revision (status {:?})", target.id, target.status ))); }
     let link = Link { parent: Some(target.id.clone()),         revises: Some(target.id.clone()),
         base: target.commit.clone(),     };
-    run_candidate(&spec, &lab, &mut state, commit, link, None, true, true) }
+    run_candidate(&spec, &lab, &mut state, commit, link, None, true, true, None) }
 #[derive(Debug)]
 pub struct Proposal {
     pub candidate: String,     pub commit: String,     pub verdict: Verdict,     pub reason: Option<String>,
@@ -312,6 +312,7 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
             EventBody::WorkerUsage(harness_core::event::WorkerUsage {
                 tokens_in: usage.tokens_in, tokens_out: usage.tokens_out, context: usage.context }))?)?; }
     let parent = link.base.clone();
+    let reviewer = crate::review::config(lab_root)?;
     let proposed = (|| -> std::result::Result<Proposal, ProposeError> {
         std::fs::write(worker.join("stdout.txt"), &run.stdout)?;
         std::fs::write(worker.join("stderr.txt"), &run.stderr)?;
@@ -326,7 +327,11 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
             crate::rules::check_subject(&subject).map_err(|error| ProposeError::Refused(error.to_string()))?; }
         let commit = git::commit_all_as(&work, &subject)?
             .ok_or_else(|| ProposeError::Refused("worker left no changes".into()))?;
-        let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false, true)?;
+        let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false, true,
+            reviewer.as_ref())?;
+        if evaluation.verdict == Verdict::RejectReview {
+            return Err(ProposeError::Refused(evaluation.reason.clone()
+                .unwrap_or_else(|| crate::review::REVIEW_REFUSED_PREFIX.into()))); }
         Ok(Proposal { candidate: evaluation.candidate,             commit,             verdict: evaluation.verdict,
             reason: evaluation.reason,             closed: evaluation.closed,             prompt: prompt_path, }) })();
     match proposed { Ok(proposal) => Ok(proposal),         Err(error) => {
@@ -495,6 +500,7 @@ fn resume(spec_path: &Path, lab_root: &Path) -> Result<Option<Proposal>> {
     let (spec, _) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
     let mut state = lab.state()?;
+    let reviewer = crate::review::config(lab_root)?;
     let generation = open_generation(&state)?.clone();
     let pending = state .candidates_of(&generation.id) .into_iter()
         .filter(|candidate| matches!(candidate.status, CandidateStatus::Proposed | CandidateStatus::Measured))
@@ -505,7 +511,8 @@ fn resume(spec_path: &Path, lab_root: &Path) -> Result<Option<Proposal>> {
     if target.status == CandidateStatus::Proposed {
         narrate(format!("run: measuring the unmeasured candidate {}", target.id));
         let link = Link { parent: target.parent.clone(), revises: target.revises.clone(), base: commit.clone() };
-        let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(target.id.clone()), false, false)?;
+        let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(target.id.clone()), false, false,
+            reviewer.as_ref())?;
         return Ok(Some(Proposal { candidate: evaluation.candidate, commit, verdict: evaluation.verdict,
             reason: evaluation.reason, closed: evaluation.closed, prompt })); }
     if target.status == CandidateStatus::Measured {
@@ -517,13 +524,20 @@ fn resume(spec_path: &Path, lab_root: &Path) -> Result<Option<Proposal>> {
         let verdict = judge::decide(baseline, value, spec.objective.direction, &gate,
             Judgment { reps: spec.objective.reps, min_effect: spec.objective.min_effect,
                 max_relative_spread: spec.objective.max_relative_spread, target: spec.objective.target });
+        let (verdict, reason) = if verdict == Verdict::Keep {
+            let base = target.parent.clone().unwrap_or_else(|| generation.base_commit.clone());
+            match reviewer.as_ref().map(|reviewer| crate::review::run(&spec, &lab, &target.id,
+                &base, &commit, value, baseline.median, reviewer)).transpose()? {
+                Some(Some(message)) => { narrate(format!("review {} refuse", target.id));
+                    (Verdict::RejectReview, Some(message)) }
+                _ => (verdict, None),         }     } else { (verdict, None) };
         let verdict_at = std::time::Instant::now();
         lab.append(&mut state, Event::with_generation(Some(generation.id.clone()),
             EventBody::CandidateVerdict(CandidateVerdict { id: target.id.clone(), verdict }))?)?;
         narrate(format!("candidate_verdict {} {verdict:?}", target.id));
         charge(&lab, &mut state, verdict_at.elapsed().as_secs_f64())?;
         let closed = close_if_stopped(&lab, &mut state, &spec.objective)?;
-        return Ok(Some(Proposal { candidate: target.id.clone(), commit, verdict, reason: None, closed, prompt })); }
+        return Ok(Some(Proposal { candidate: target.id.clone(), commit, verdict, reason, closed, prompt })); }
     Ok(None) }
 fn loop_generation(state: &State) -> Option<&Generation> {
     state .current_generation .as_ref() .and_then(|id| state.generations.get(id))
@@ -589,6 +603,7 @@ fn prelude(     lab: &Lab,     state: &mut State,     generation: &Generation,  
     Ok((generation, epoch, baseline)) }
 fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     commit: Option<&str>,
     link: Link,     named: Option<String>,     apply_stop_rules: bool,     records_proposal: bool,
+    review: Option<&crate::spec::ProposerSpec>,
 ) -> Result<Evaluation> {
     let generation = open_generation(state)?.clone();
     let (generation, epoch, baseline) = prelude(lab, state, &generation, spec, apply_stop_rules)?;
@@ -610,7 +625,7 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
     let measured_seconds = measured_at.elapsed().as_secs_f64();
     let judgment = Judgment { reps: spec.objective.reps,         min_effect: spec.objective.min_effect,
         max_relative_spread: spec.objective.max_relative_spread, target: spec.objective.target };
-    let (verdict, reason, _) = match outcome { Outcome::Measured(measured) => {
+    let (verdict, reason, failed_checks, objective) = match outcome { Outcome::Measured(measured) => {
             let value = objective_value(&measured.result.metrics, &spec.objective.metric)?;
             let verdict = judge::decide(                 baseline,                 value,
                 spec.objective.direction,                 &measured.result.gate,                 judgment,             );
@@ -647,9 +662,16 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
                         gate: measured.result.gate.clone(),                         baseline_epoch: epoch,
                         failed_checks: failed_checks.clone(),                     }),                 )?,             )?;
             narrate(format!("candidate_measured {candidate}"));
-            (verdict, None, failed_checks) }
-        Outcome::Crash { reason, .. } => { charge(lab, state, measured_seconds)?; (Verdict::Crash, Some(reason), Vec::new()) }
-        Outcome::Invalid { reason, .. } => { charge(lab, state, measured_seconds)?; (Verdict::Invalid, Some(reason), Vec::new()) }     };
+            (verdict, None, failed_checks, Some(value)) }
+        Outcome::Crash { reason, .. } => { charge(lab, state, measured_seconds)?; (Verdict::Crash, Some(reason), Vec::new(), None) }
+        Outcome::Invalid { reason, .. } => { charge(lab, state, measured_seconds)?; (Verdict::Invalid, Some(reason), Vec::new(), None) }     };
+    let (verdict, reason) = match (verdict, review, objective) {
+        (Verdict::Keep, Some(reviewer), Some(value)) => {
+            match crate::review::run(spec, lab, &candidate, &link.base, &commit, value, baseline.median, reviewer)? {
+                Some(message) => { narrate(format!("review {candidate} refuse"));
+                    (Verdict::RejectReview, Some(message)) }
+                None => (Verdict::Keep, None),         }     }
+        (verdict, _, _) => (verdict, reason),     };
     let verdict_at = std::time::Instant::now();
     lab.append(         state,         Event::with_generation(             Some(generation.id.clone()),
             EventBody::CandidateVerdict(CandidateVerdict { id: candidate.clone(), verdict }),         )?, )?;
@@ -2333,6 +2355,129 @@ mod tests {
         assert!(error.contains(task.display().to_string().as_str()), "{error}");
         assert_eq!(Lab::new(&lab).state().unwrap().candidates.len(), 1);
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn subject_with_reviewer(root: &Path) -> String {
+        subject_repo(root);
+        fs::write(
+            root.join("reviewer.cmd"),
+            concat!(
+                "@echo off\r\n",
+                "findstr \"^\" > \"%PROPOSER_PROMPT_COPY%\"\r\n",
+                "if \"%REVIEWER_MODE%\" == \"refuse\" (\r\n",
+                "  echo {\"verdict\":\"refuse\",\"cause\":\"requirements\",\"reason\":\"misses the task\"}\r\n",
+                ") else if \"%REVIEWER_MODE%\" == \"garbage\" (\r\n",
+                "  echo not json\r\n",
+                ") else if \"%REVIEWER_MODE%\" == \"dirty\" (\r\n",
+                "  echo x > stray.txt\r\n",
+                "  echo {\"verdict\":\"accept\"}\r\n",
+                ") else (\r\n",
+                "  echo {\"verdict\":\"accept\"}\r\n",
+                ")\r\n",
+                "exit /b 0\r\n"
+            ),
+        )
+        .unwrap();
+        git::run(root, &["add", "reviewer.cmd"]).unwrap();
+        git::run(root, &["commit", "--quiet", "--amend", "--no-edit"]).unwrap();
+        git::head(root).unwrap()
+    }
+
+    fn write_review_gate(spec_path: &Path, lab: &Path, mode: &str, command: Option<&str>) {
+        fs::write(
+            Lab::new(lab).review_gate(),
+            serde_json::json!({
+                "command": ["cmd", "/D", "/Q", "/C", command.unwrap_or("reviewer.cmd")],
+                "timeoutSec": 30,
+                "env": {
+                    "REVIEWER_MODE": mode,
+                    "PROPOSER_PROMPT_COPY": spec_path
+                        .with_file_name("prompt-copy.txt")
+                        .display()
+                        .to_string(),
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    fn lab_for_review_gate() -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf, String) {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_with_reviewer(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+        (root, lab, spec_path, base)
+    }
+
+    #[test]
+    fn the_review_gate_refuses_a_keep_and_records_the_refusal() {
+        let (root, lab, spec_path, _) = lab_for_review_gate();
+        write_review_gate(&spec_path, &lab, "refuse", None);
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert_eq!(error, "review refused: requirements (misses the task)");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert_eq!(state.candidates.len(), 1);
+        let candidate = state.candidates.values().next().unwrap();
+        assert_eq!(candidate.status, CandidateStatus::RejectReview);
+        let events = fs::read_to_string(lab.events()).unwrap();
+        assert!(events.contains("proposal_refused"), "{events}");
+        assert!(events.contains("reject_review"), "{events}");
+        assert_eq!(git::head(&lab.work()).unwrap(), candidate.commit);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_review_gate_accepts_a_keep() {
+        let (root, lab, spec_path, _) = lab_for_review_gate();
+        write_review_gate(&spec_path, &lab, "accept", None);
+
+        let proposal = propose(&spec_path, &lab, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        assert_eq!(proposal.reason, None);
+        let prompt = fs::read_to_string(root.join("prompt-copy.txt")).unwrap().replace("\r\n", "\n");
+        assert!(prompt.contains("# Review candidate"), "{prompt}");
+        assert!(prompt.contains("## Review rubric"), "{prompt}");
+        assert!(prompt.contains("LAB_RESULT_FILE"), "{prompt}");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert_eq!(state.candidates[&proposal.candidate].status, CandidateStatus::Keep);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_broken_reviewer_refuses_with_the_review_failed_cause() {
+        let (root, lab, spec_path, _) = lab_for_review_gate();
+        write_review_gate(&spec_path, &lab, "accept", Some("missing-reviewer.cmd"));
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert!(error.starts_with("review refused: review-failed (reviewer exited with code"), "{error}");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert_eq!(state.candidates.len(), 1);
+        assert!(state.candidates.values().all(|candidate| candidate.status == CandidateStatus::RejectReview));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn without_a_marker_the_gate_stays_off() {
+        let (root, lab, spec_path, _) = lab_for_review_gate();
+
+        let proposal = propose(&spec_path, &lab, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        let prompt = fs::read_to_string(root.join("prompt-copy.txt")).unwrap().replace("\r\n", "\n");
+        assert!(prompt.starts_with("# Candidate "), "{prompt}");
+        assert!(prompt.contains("# Review candidate") == false, "{prompt}");
+        let lab = Lab::new(&lab);
+        assert!(!lab.worker(&proposal.candidate).join("review-stdout.txt").exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

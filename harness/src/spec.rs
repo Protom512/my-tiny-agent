@@ -73,7 +73,7 @@ pub enum Network {
 pub enum ModelStateDefault {
     #[default]
     Unloaded,     LoadedIdle,     LoadedFixed, }
-impl ProposerSpec { fn validate(&self) -> harness_core::Result<()> { use harness_core::Error::Schema;
+impl ProposerSpec { pub(crate) fn validate(&self) -> harness_core::Result<()> { use harness_core::Error::Schema;
         if self.command.is_empty() { return Err(Schema("proposer.command is empty".into())); }
         if self.timeout_sec == 0 { return Err(Schema("proposer.timeoutSec must be positive".into())); }
         Ok(()) } }

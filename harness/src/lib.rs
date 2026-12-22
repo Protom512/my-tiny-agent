@@ -10,6 +10,7 @@ pub mod oracle;
 pub mod overview;
 pub mod report;
 pub mod retro;
+pub mod review;
 pub mod rules;
 pub mod sandbox;
 pub mod spec;
