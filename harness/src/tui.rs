@@ -791,6 +791,22 @@ mod tests {
     }
 
     #[test]
+    fn lab_subject_ignores_empty_records_and_requests_get_distinct_paths() {
+        let root = temp_root();
+        let labs = root.join(".harness").join("labs");
+        let lab = labs.join("alpha");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("subject"), "   \n").unwrap();
+        assert_eq!(lab_subject(&lab), None);
+        let first = record_request(&labs, "one").unwrap();
+        let second = record_request(&labs, "two").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read_to_string(&first).unwrap(), "one");
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), "two");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn event_lines_are_summarized() {
         fn event(body: EventBody) -> Event {
             Event { schema_version: 1, event_id: "e".into(), at: "2026-12-01T00:00:00Z".into(),
