@@ -6,7 +6,7 @@ use crate::spec::Spec;
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use harness_core::event::{Event, EventBody};
-use harness_core::state::{Candidate, CandidateStatus, State};
+use harness_core::state::{Candidate, CandidateStatus};
 use harness_core::{Error, Result};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
@@ -583,7 +583,7 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
     use harness_core::result::{Direction, GateResult, Metric};
-    use harness_core::state::{Budget, ModelState, Scope, TransformClass};
+    use harness_core::state::{Budget, ModelState, Scope, State, TransformClass};
     use ratatui::backend::TestBackend;
     use std::collections::BTreeMap;
 
