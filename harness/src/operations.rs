@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 use harness_core::event::{ BaselineMeasured, BudgetSpent, CandidateMeasured, CandidateProposed, CandidateVerdict, Event, EventBody,
-    GenerationClosed, GenerationOpened, PromoteBlocked, ProposalRefused, RetroFailed, };
+    GenerationClosed, GenerationOpened, PromoteBlocked, ProposalRefused, RetroFailed, ReviewNotes, };
 use harness_core::blob::BlobStore;
 use harness_core::hash;
 use harness_core::judge::{self, BaselineStats, Judgment};
@@ -446,6 +446,10 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
         runs,         results,         closed,     }) }
 fn attempt_auto_promote(spec_path: &Path, lab_root: &Path, subject: &Path, candidate: &str) {
     let lab = Lab::new(lab_root);
+    if let Ok(state) = lab.state() {
+        if let Some(notes) = state.candidates.get(candidate).and_then(|record| record.review_notes.as_deref()) {
+            record_promote_blocked(&lab, candidate, &format!("review notes require a manual promote: {notes}"));
+            return; } }
     match try_promote(spec_path, lab_root, subject, true) {
         Ok(PromoteOutcome::Promoted(commit)) => {
             log::info!("auto-promote: the keep {candidate} landed on the subject at {commit}"); }
@@ -486,6 +490,38 @@ fn append_refusal_feedback(lab_root: &Path, reason: &str) {
     let written = std::fs::OpenOptions::new().create(true).append(true).open(&path)
         .and_then(|mut file| writeln!(file, "\n## 拒否フィードバック(自動)\nこの理由で3回拒否された: 「{reason}」\n以降の提案はこの指摘に必ず従うこと。"));
     if let Err(error) = written { log::warn!("task.md refusal feedback append failed: {error}"); } }
+const REVIEW_ESCALATION_LIMIT: usize = 3;
+fn review_refusal_streak(lab: &Lab, generation: &str, cause: &str) -> usize { let mut streak = 0;
+    let record = harness_core::log::load(&lab.events()).unwrap_or_default();
+    for event in record.into_iter().rev() {
+        if event.generation.as_deref() != Some(generation) { break; }
+        match event.body { EventBody::ProposalRefused(refused) => {
+                if refusal_cause_key(&refused.reason) == cause { streak += 1; } else { break; } }
+            EventBody::CandidateVerdict(CandidateVerdict { verdict, .. }) if verdict != Verdict::RejectReview => break,
+            _ => {} } }
+    streak }
+fn append_review_feedback(lab_root: &Path, reason: &str) {
+    use std::io::Write;
+    let path = Lab::new(lab_root).root().join("task.md");
+    let written = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        .and_then(|mut file| writeln!(file, "\n## レビューフィードバック(自動)\nレビュアーがこの指摘で候補を拒否した: 「{reason}」\n以降の提案はこの指摘に必ず従うこと。"));
+    if let Err(error) = written { log::warn!("task.md review feedback append failed: {error}"); } }
+fn gate_verdict(spec: &Spec, lab: &Lab, state: &mut State, generation: &Generation, candidate: &str,
+    base: &str, commit: &str, value: f64, baseline: f64, reviewer: &crate::spec::ProposerSpec,
+) -> Result<(Verdict, Option<String>)> {
+    let Some(message) = crate::review::run(spec, lab, candidate, base, commit, value, baseline, reviewer)? else {
+        return Ok((Verdict::Keep, None)); };
+    let cause = refusal_cause_key(&message);
+    let streak = review_refusal_streak(lab, &generation.id, cause);
+    if streak == 0 { append_review_feedback(lab.root(), &message); }
+    if streak + 1 >= REVIEW_ESCALATION_LIMIT {
+        lab.append(state, Event::with_generation(Some(generation.id.clone()),
+            EventBody::ReviewNotes(ReviewNotes { id: candidate.to_string(), reason: message.clone() }))?)?;
+        narrate(format!("review {candidate} notes"));
+        return Ok((Verdict::Keep, Some(message))); }
+    narrate(format!("review {candidate} refuse"));
+    Ok((Verdict::RejectReview, Some(message)))
+}
 fn close_when_budget_spent(spec_path: &Path, lab_root: &Path) -> Result<()> {
     let (spec, _) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
@@ -526,11 +562,10 @@ fn resume(spec_path: &Path, lab_root: &Path) -> Result<Option<Proposal>> {
                 max_relative_spread: spec.objective.max_relative_spread, target: spec.objective.target });
         let (verdict, reason) = if verdict == Verdict::Keep {
             let base = target.parent.clone().unwrap_or_else(|| generation.base_commit.clone());
-            match reviewer.as_ref().map(|reviewer| crate::review::run(&spec, &lab, &target.id,
-                &base, &commit, value, baseline.median, reviewer)).transpose()? {
-                Some(Some(message)) => { narrate(format!("review {} refuse", target.id));
-                    (Verdict::RejectReview, Some(message)) }
-                _ => (verdict, None),         }     } else { (verdict, None) };
+            match reviewer.as_ref() {
+                Some(reviewer) => gate_verdict(&spec, &lab, &mut state, &generation, &target.id,
+                    &base, &commit, value, baseline.median, reviewer)?,
+                None => (verdict, None),         }     } else { (verdict, None) };
         let verdict_at = std::time::Instant::now();
         lab.append(&mut state, Event::with_generation(Some(generation.id.clone()),
             EventBody::CandidateVerdict(CandidateVerdict { id: target.id.clone(), verdict }))?)?;
@@ -666,11 +701,8 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
         Outcome::Crash { reason, .. } => { charge(lab, state, measured_seconds)?; (Verdict::Crash, Some(reason), Vec::new(), None) }
         Outcome::Invalid { reason, .. } => { charge(lab, state, measured_seconds)?; (Verdict::Invalid, Some(reason), Vec::new(), None) }     };
     let (verdict, reason) = match (verdict, review, objective) {
-        (Verdict::Keep, Some(reviewer), Some(value)) => {
-            match crate::review::run(spec, lab, &candidate, &link.base, &commit, value, baseline.median, reviewer)? {
-                Some(message) => { narrate(format!("review {candidate} refuse"));
-                    (Verdict::RejectReview, Some(message)) }
-                None => (Verdict::Keep, None),         }     }
+        (Verdict::Keep, Some(reviewer), Some(value)) => gate_verdict(spec, lab, state, &generation,
+            &candidate, &link.base, &commit, value, baseline.median, reviewer)?,
         (verdict, _, _) => (verdict, reason),     };
     let verdict_at = std::time::Instant::now();
     lab.append(         state,         Event::with_generation(             Some(generation.id.clone()),
@@ -2367,6 +2399,8 @@ mod tests {
                 "findstr \"^\" > \"%PROPOSER_PROMPT_COPY%\"\r\n",
                 "if \"%REVIEWER_MODE%\" == \"refuse\" (\r\n",
                 "  echo {\"verdict\":\"refuse\",\"cause\":\"requirements\",\"reason\":\"misses the task\"}\r\n",
+                ") else if \"%REVIEWER_MODE%\" == \"refuse2\" (\r\n",
+                "  echo {\"verdict\":\"refuse\",\"cause\":\"maintainability\",\"reason\":\"tangles the flow\"}\r\n",
                 ") else if \"%REVIEWER_MODE%\" == \"garbage\" (\r\n",
                 "  echo not json\r\n",
                 ") else if \"%REVIEWER_MODE%\" == \"dirty\" (\r\n",
@@ -2478,6 +2512,109 @@ mod tests {
         assert!(prompt.contains("# Review candidate") == false, "{prompt}");
         let lab = Lab::new(&lab);
         assert!(!lab.worker(&proposal.candidate).join("review-stdout.txt").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn three_same_cause_review_refusals_escalate_to_a_keep_with_notes() {
+        let (root, lab, spec_path, _) = lab_for_review_gate();
+        write_review_gate(&spec_path, &lab, "refuse", None);
+
+        assert!(propose(&spec_path, &lab, None).is_err());
+        assert!(propose(&spec_path, &lab, None).is_err());
+        let proposal = propose(&spec_path, &lab, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        assert_eq!(proposal.reason.as_deref(), Some("review refused: requirements (misses the task)"));
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        let noted: Vec<_> = state.candidates.values().filter(|record| record.review_notes.is_some()).collect();
+        assert_eq!(noted.len(), 1);
+        assert_eq!(noted[0].status, CandidateStatus::Keep);
+        assert_eq!(noted[0].review_notes.as_deref(), Some("review refused: requirements (misses the task)"));
+        let events = fs::read_to_string(lab.events()).unwrap();
+        assert_eq!(events.matches("proposal_refused").count(), 2);
+        assert!(events.contains("review_notes"), "{events}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn different_causes_do_not_escalate() {
+        let (root, lab, spec_path, _) = lab_for_review_gate();
+        write_review_gate(&spec_path, &lab, "refuse", None);
+        assert!(propose(&spec_path, &lab, None).is_err());
+        write_review_gate(&spec_path, &lab, "refuse2", None);
+        assert!(propose(&spec_path, &lab, None).is_err());
+        write_review_gate(&spec_path, &lab, "refuse", None);
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert_eq!(error, "review refused: requirements (misses the task)");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert_eq!(state.candidates.len(), 3);
+        assert!(state.candidates.values().all(|record| record.review_notes.is_none()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_escalated_keep_does_not_auto_promote() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_with_reviewer(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+        write_review_gate(&spec_path, &lab, "refuse", None);
+        let task = root.join("task.md");
+        fs::write(&task, "Make it fast.\n").unwrap();
+
+        let run = loop_propose(&spec_path, &lab, &task, Some(3), 0, Some(&subject)).unwrap();
+        assert_eq!(run.results.len(), 3);
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert_eq!(git::head(&subject).unwrap(), base);
+        let events = harness_core::log::load(&lab.events()).unwrap();
+        let blocked: Vec<_> = events.iter()
+            .filter_map(|event| match &event.body { EventBody::PromoteBlocked(blocked) => Some(blocked), _ => None })
+            .collect();
+        assert_eq!(blocked.len(), 1);
+        assert!(blocked[0].reason.starts_with("review notes require a manual promote"), "{}", blocked[0].reason);
+        let noted: Vec<_> = state.candidates.values().filter(|record| record.review_notes.is_some()).collect();
+        assert_eq!(noted.len(), 1);
+        assert_eq!(noted[0].status, CandidateStatus::Keep);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn review_feedback_reaches_task_md_once_per_cause() {
+        let (root, lab, spec_path, _) = lab_for_review_gate();
+        write_review_gate(&spec_path, &lab, "refuse", None);
+
+        assert!(propose(&spec_path, &lab, None).is_err());
+        assert!(propose(&spec_path, &lab, None).is_err());
+        let notes = fs::read_to_string(Lab::new(&lab).root().join("task.md")).unwrap();
+        assert_eq!(notes.matches("レビューフィードバック").count(), 1);
+        assert!(notes.contains("review refused: requirements (misses the task)"), "{notes}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_concluded_candidate_between_review_refusals_resets_the_streak() {
+        let (root, lab, spec_path, base) = lab_for_review_gate();
+        write_proposer_spec(&spec_path, &base, "improve-twice", 30);
+        write_review_gate(&spec_path, &lab, "refuse", None);
+        assert!(propose(&spec_path, &lab, None).is_err());
+        assert!(propose(&spec_path, &lab, None).is_err());
+        write_review_gate(&spec_path, &lab, "accept", None);
+        assert!(propose(&spec_path, &lab, None).is_ok());
+        write_review_gate(&spec_path, &lab, "refuse", None);
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert_eq!(error, "review refused: requirements (misses the task)");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert_eq!(state.candidates.len(), 4);
+        assert!(state.candidates.values().all(|record| record.review_notes.is_none()));
         fs::remove_dir_all(root).unwrap();
     }
 }
