@@ -259,12 +259,18 @@ pub fn lab_subject(lab_root: &Path) -> Option<PathBuf> {
 }
 
 pub fn record_request(labs_root: &Path, request: &str) -> Result<PathBuf> {
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let mut stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
     let harness_root = labs_root.parent().unwrap_or(labs_root);
     let requests = harness_root.join("requests");
     std::fs::create_dir_all(&requests)
         .map_err(|error| Error::Runner(format!("cannot create {}: {error}", requests.display())))?;
-    let request_path = requests.join(format!("nl-{stamp}.txt"));
+    let request_path = loop {
+        let candidate = requests.join(format!("nl-{stamp}.txt"));
+        if !candidate.exists() {
+            break candidate;
+        }
+        stamp += 1;
+    };
     std::fs::write(&request_path, request)
         .map_err(|error| Error::Runner(format!("cannot write {}: {error}", request_path.display())))?;
     Ok(request_path)
