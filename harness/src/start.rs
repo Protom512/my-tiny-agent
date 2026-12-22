@@ -53,7 +53,12 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
             out.display() ))); }
     let reused = out.join("spec.json").is_file() && out.join("task.md").is_file();
     let mut agent_summary = serde_json::json!({ "reused": true });
-    if !reused { let agent = load_agent(agent_path.as_deref())?;
+    if !reused { let mut agent = load_agent(agent_path.as_deref())?;
+        let scratch = out.join("scratch");
+        std::fs::create_dir_all(&scratch)
+            .map_err(|error| Error::Runner(format!("cannot create {}: {error}", scratch.display())))?;
+        agent.env.insert("TMP".into(), scratch.to_string_lossy().into_owned());
+        agent.env.insert("TEMP".into(), scratch.to_string_lossy().into_owned());
         agent_summary = serde_json::json!({ "command": agent.command, "timeoutSec": agent.timeout_sec, });
         let prompt = prompt(&subject, &head, &out, &request)?;
         std::fs::create_dir_all(&out)
@@ -222,7 +227,7 @@ fn prompt(subject: &Path, head: &str, out: &Path, request: &str) -> Result<Strin
     prompt.push_str("- the gate judges committed or working-tree changes only, and ignores untracked test artifacts (blobs/, target/, coverage output): test runs of the oracle must not be counted as changes.\n");
     prompt.push_str("- the harness runs the gate on the base checkout with no changes before any candidate (env LAB_GATE_ON_BASE=1 marks that run): the gate must pass when nothing is changed. Never fail the gate merely because the diff is empty or no in-scope file changed.\n");
     prompt.push_str("- task.md briefs the worker of the lab; it names the editable scope of the spec (for example: You may edit only: src) and carries the committing rule: Do not commit and do not stage. The harness commits for you. When the task adds workspace members or new dependencies, the scope must include Cargo.lock.\n\n");
-    prompt.push_str("Rules: work only in the output directory; never touch the subject repository.\n\n");
+    prompt.push_str("Rules: work only in the output directory; never touch the subject repository. Put all temporary work (scratch projects, probes, measurement scripts) into the scratch directory inside your output directory; the harness points TMP and TEMP there, and the guard refuses the draft if any file changes elsewhere in the subject, untracked files included.\n\n");
     prompt.push_str("The subject, at the head commit, checked out. Its tracked files:\n");
     for path in git::tracked(subject)? { prompt.push_str(&path);
         prompt.push('\n'); }
