@@ -334,7 +334,10 @@ pub fn run_request(labs_root: &Path, subject: &Path, request: &str) -> Result<St
         &out_text,
         "--approve",
     ]);
-    let output = match crate::job::silent(&mut command).output() {
+    let output = match crate::job::silent(&mut command)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
         Ok(output) => output,
         Err(error) => return Ok(format!("start failed: {error}")),
     };
