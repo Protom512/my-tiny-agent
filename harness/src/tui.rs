@@ -6,7 +6,7 @@ use crate::spec::Spec;
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use harness_core::event::{Event, EventBody};
-use harness_core::state::{Candidate, CandidateStatus, State};
+use harness_core::state::{Candidate, CandidateStatus};
 use harness_core::{Error, Result};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
