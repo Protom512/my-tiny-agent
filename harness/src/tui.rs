@@ -351,16 +351,17 @@ pub fn run_request(labs_root: &Path, subject: &Path, request: &str) -> Result<St
     let recorded = std::fs::read_to_string(out.join(crate::overview::FAILURE_FILE))
         .ok()
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| value["reason"].as_str().map(str::to_string));
+        .and_then(|value| value["reason"].as_str().map(str::trim).filter(|reason| !reason.is_empty()).map(str::to_string));
     if let Some(reason) = recorded {
         return Ok(reason);
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let line = stderr.lines().rev().map(str::trim).find(|line| !line.is_empty());
-    match line {
-        Some(line) => Ok(line.to_string()),
-        None => Ok(format!("start exited with {}", output.status)),
+    for stream in [&output.stderr, &output.stdout] {
+        let text = String::from_utf8_lossy(stream);
+        if let Some(line) = text.lines().rev().map(str::trim).find(|line| !line.is_empty()) {
+            return Ok(line.to_string());
+        }
     }
+    Ok(format!("start exited with {}", output.status))
 }
 
 pub fn perform(effect: &Effect, labs_root: &Path, subject: &Path) -> Result<()> {
