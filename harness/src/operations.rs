@@ -39,10 +39,10 @@ pub fn init(
     let lab = Lab::new(lab_root);
     verify_commit(subject, &spec.generation.base_commit)?;
     std::fs::create_dir_all(lab.root())?;
-    std::fs::write(lab.root().join("subject"), subject.display().to_string())?;
     let mut state = lab.state()?;
     if let Some(open) = state.current_generation.clone() { return Err(Error::State(format!(
             "generation {open} is still open; promote or close it before opening a new one" ))); }
+    std::fs::write(lab.root().join("subject"), subject.display().to_string())?;
     if lab.work().exists() {
         let latest = state .generations .values() .max_by_key(|generation| generation.opened_at.clone())
             .ok_or_else(|| {
