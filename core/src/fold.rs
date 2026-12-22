@@ -54,7 +54,7 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
                     revises: payload.revises.clone(),                     status: CandidateStatus::Proposed,
                     metrics: Vec::new(),                     gate: None,
                     baseline_epoch: None,                     seq,
-                    failed_checks: Vec::new(),                 },             ); }
+                    failed_checks: Vec::new(), review_notes: None,                 },             ); }
         EventBody::CandidateMeasured(payload) => { open_generation(state, event)?;
             let generation_id = event.generation.clone().expect("checked");
             let generation = state.generations.get(&generation_id).expect("checked");
@@ -82,7 +82,7 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
             let candidate = candidate_mut(state, &payload.id, &generation_id)?;
             let unmeasured = matches!(                 verdict,                 crate::state::Verdict::Keep
                     | crate::state::Verdict::RejectMetric | crate::state::Verdict::Revise
-                    | crate::state::Verdict::RejectGate );
+                    | crate::state::Verdict::RejectGate | crate::state::Verdict::RejectReview );
             if unmeasured && candidate.status != CandidateStatus::Measured {
                 return Err(crate::Error::State(format!("candidate {} has not been measured", payload.id))); }
             if !unmeasured && candidate.status != CandidateStatus::Proposed { return Err(crate::Error::State(format!(
@@ -104,7 +104,11 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
             if let Some(generation) = state.generations.get_mut(id) {
                 generation.retro_failed = Some(payload.reason.clone()); } } }
         EventBody::WorkerUsage(_) => {}
-        EventBody::PromoteBlocked(_) => {} }
+        EventBody::PromoteBlocked(_) => {}
+        EventBody::ReviewNotes(payload) => { open_generation(state, event)?;
+            let generation_id = event.generation.clone().expect("checked");
+            let candidate = candidate_mut(state, &payload.id, &generation_id)?;
+            candidate.review_notes = Some(payload.reason.clone()); } }
     Ok(()) }
 fn open_generation<'a>(state: &'a State, event: &Event) -> crate::Result<&'a Generation> { let id =
         event.generation.as_deref().ok_or_else(|| crate::Error::State("event has no generation".into()))?;
@@ -424,5 +428,56 @@ mod tests {
             .unwrap(),
         );
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn reject_review_requires_a_measured_candidate() {
+        let (mut state, _) = open();
+        baseline(&mut state);
+        propose(&mut state, "c1");
+        assert!(verdict(&mut state, "c1", crate::state::Verdict::RejectReview).is_err());
+        assert_eq!(state.candidates["c1"].status, CandidateStatus::Proposed);
+    }
+
+    #[test]
+    fn reject_review_folds_the_status() {
+        let (mut state, _) = open();
+        baseline(&mut state);
+        propose(&mut state, "c1");
+        measure(&mut state, "c1", 50.0);
+        verdict(&mut state, "c1", crate::state::Verdict::RejectReview).unwrap();
+        assert_eq!(state.candidates["c1"].status, CandidateStatus::RejectReview);
+        assert_eq!(state.frontier, None);
+    }
+
+    #[test]
+    fn review_notes_record_the_reason_on_the_candidate() {
+        let (mut state, _) = open();
+        baseline(&mut state);
+        propose(&mut state, "c1");
+        apply(
+            &mut state,
+            &Event::with_generation(
+                Some("g1".into()),
+                EventBody::ReviewNotes(ReviewNotes { id: "c1".into(), reason: "reward hack".into() }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.candidates["c1"].review_notes.as_deref(), Some("reward hack"));
+    }
+
+    #[test]
+    fn review_notes_refuse_an_unknown_candidate() {
+        let (mut state, _) = open();
+        assert!(apply(
+            &mut state,
+            &Event::with_generation(
+                Some("g1".into()),
+                EventBody::ReviewNotes(ReviewNotes { id: "missing".into(), reason: "x".into() }),
+            )
+            .unwrap(),
+        )
+        .is_err());
     }
 }

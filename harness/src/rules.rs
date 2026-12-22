@@ -24,7 +24,8 @@ pub fn stop_reason(     state: &State,     generation: &str,     now: OffsetDate
         return Some(CloseReason::Budget); }
     let mut concluded: Vec<CandidateStatus> = state .candidates_of(&generation.id) .into_iter()
         .map(|candidate| candidate.status) .filter(|status| { matches!(                 status,
-                CandidateStatus::Keep | CandidateStatus::RejectMetric | CandidateStatus::RejectGate ) }) .collect();
+                CandidateStatus::Keep | CandidateStatus::RejectMetric | CandidateStatus::RejectGate
+                | CandidateStatus::RejectReview ) }) .collect();
     concluded.reverse();
     let latest = |limit: usize| concluded.iter().take(limit).copied().collect::<Vec<_>>();
     let tail = latest(NO_KEEP_LIMIT);
@@ -343,5 +344,29 @@ mod tests {
             "ログ出力を env_logger に移す",
         ] {
             assert!(check_subject(good).is_ok(), "should accept: {good}"); }
+    }
+
+    #[test]
+    fn five_consecutive_review_refusals_close_as_stalled() {
+        use Verdict::*;
+        assert_eq!(reason(&[RejectReview; 5], 100), Some(CloseReason::Stalled));
+        assert_eq!(
+            reason(&[RejectMetric, RejectMetric, RejectReview, RejectReview, RejectReview], 100),
+            Some(CloseReason::Stalled)
+        );
+        assert_eq!(
+            reason(&[RejectReview, RejectReview, RejectReview, RejectReview, RejectGate], 100),
+            Some(CloseReason::Stalled)
+        );
+    }
+
+    #[test]
+    fn a_keep_after_review_refusals_resets_the_stall() {
+        use Verdict::*;
+        assert_eq!(reason(&[RejectReview, RejectReview, RejectReview, RejectReview, Keep], 100), None);
+        assert_eq!(
+            reason(&[RejectReview, Keep, RejectReview, RejectReview, RejectReview], 100),
+            None
+        );
     }
 }

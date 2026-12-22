@@ -119,6 +119,7 @@ mod tests {
             baseline_epoch: Some(0),
             seq,
             failed_checks: Vec::new(),
+            review_notes: None,
         }
     }
 

@@ -109,7 +109,7 @@ fn aggregate_of(generation_id: &str, events: &[Event]) -> RetroReport {
                 Verdict::Revise => report.verdicts.revise += 1,
                 Verdict::RejectGate => report.verdicts.reject_gate += 1,
                 Verdict::Crash | Verdict::Invalid => report.classification.mechanism_failure += 1,
-                Verdict::Undiscriminated => report.classification.rejected_by_judgment += 1,
+                Verdict::Undiscriminated | Verdict::RejectReview => report.classification.rejected_by_judgment += 1,
             },
             EventBody::ProposalRefused(payload) => {
                 report.verdicts.refusal += 1;

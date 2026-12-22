@@ -486,6 +486,7 @@ fn event_line(event: &Event) -> String {
         EventBody::ScopeChanged(payload) => format!("scope_changed {}", payload.scope.current.join(",")),
         EventBody::ProposalRefused(payload) => format!("proposal_refused {}", payload.reason),
         EventBody::PromoteBlocked(payload) => format!("promote_blocked {} {}", payload.id, payload.reason),
+        EventBody::ReviewNotes(payload) => format!("review_notes {} {}", payload.id, payload.reason),
         EventBody::RetroFailed(payload) => format!("retro_failed {}", payload.reason),
         EventBody::WorkerUsage(payload) => format!("worker_usage in {} out {} context {}",
             payload.tokens_in, payload.tokens_out, payload.context),
@@ -497,7 +498,7 @@ mod tests {
     use super::*;
     use crossterm::event::KeyModifiers;
     use harness_core::result::{Direction, GateResult, Metric};
-    use harness_core::state::{Budget, ModelState, Scope, TransformClass};
+    use harness_core::state::{Budget, ModelState, Scope, State, TransformClass};
     use ratatui::backend::TestBackend;
     use std::collections::BTreeMap;
 

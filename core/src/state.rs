@@ -69,19 +69,22 @@ pub struct Candidate { pub id: CandidateId,     pub generation: GenerationId,   
     #[serde(default)]
     pub seq: u32,
     #[serde(default)]
-    pub failed_checks: Vec<FailedCheck>, }
+    pub failed_checks: Vec<FailedCheck>,
+    #[serde(default)]
+    pub review_notes: Option<String>, }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FailedCheck { pub name: String,     pub reason: String, }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum CandidateStatus { Proposed,     Measured,
-    Revise,     Keep,     RejectMetric,     RejectGate,     Crash,     Invalid,     Undiscriminated, }
+    Revise,     Keep,     RejectMetric,     RejectGate,     RejectReview,     Crash,     Invalid,     Undiscriminated, }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum Verdict { Keep,     RejectMetric,     Revise,     RejectGate,     Crash,     Invalid,     Undiscriminated, }
+pub enum Verdict { Keep,     RejectMetric,     Revise,     RejectGate,     RejectReview,     Crash,     Invalid,     Undiscriminated, }
 impl From<Verdict> for CandidateStatus { fn from(verdict: Verdict) -> Self { match verdict {
             Verdict::Keep => CandidateStatus::Keep,             Verdict::Revise => CandidateStatus::Revise,
             Verdict::RejectMetric => CandidateStatus::RejectMetric,
-            Verdict::RejectGate => CandidateStatus::RejectGate, Verdict::Crash => CandidateStatus::Crash,
+            Verdict::RejectGate => CandidateStatus::RejectGate,             Verdict::RejectReview => CandidateStatus::RejectReview,
+            Verdict::Crash => CandidateStatus::Crash,
             Verdict::Invalid => CandidateStatus::Invalid,             Verdict::Undiscriminated => CandidateStatus::Undiscriminated,         } } }

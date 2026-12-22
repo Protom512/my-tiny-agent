@@ -19,7 +19,7 @@ pub enum EventBody { GenerationOpened(GenerationOpened),     GenerationClosed(Ge
     CandidateMeasured(CandidateMeasured),     CandidateVerdict(CandidateVerdict),
     BudgetSpent(BudgetSpent),     ScopeChanged(ScopeChanged),     ProposalRefused(ProposalRefused),
     RetroFailed(RetroFailed),     WorkerUsage(WorkerUsage),
-    PromoteBlocked(PromoteBlocked), }
+    PromoteBlocked(PromoteBlocked),     ReviewNotes(ReviewNotes), }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationOpened {
@@ -63,6 +63,9 @@ pub struct RetroFailed { pub reason: String, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PromoteBlocked { pub id: String,     pub reason: String, }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewNotes { pub id: String,     pub reason: String, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerUsage { pub tokens_in: u64,     pub tokens_out: u64,     pub context: u64, }

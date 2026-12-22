@@ -876,6 +876,7 @@ mod tests {
                 baseline_epoch: None,
                 seq: 0,
                 failed_checks: vec![],
+                review_notes: None,
             },
         );
         state
