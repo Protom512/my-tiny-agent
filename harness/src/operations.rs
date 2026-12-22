@@ -362,6 +362,8 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
     let mut stopped = None;
     let mut closed = None;
     let mut generation_id = None;
+    let mut refusal_cause = None;
+    let mut refusal_count = 0;
     while stopped.is_none() { let mut state = lab.state()?;
         let watched = loop_generation(&state).map(|generation| (generation.id.clone(), generation.close_reason));
         generation_id = watched.as_ref().map(|(id, _)| id.clone());
@@ -376,6 +378,7 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
             break; }
         match resume(spec_path, lab_root) { Ok(Some(proposal)) => { results.push(proposal_json(&proposal));
                 runs += 1;
+                refusal_count = 0;
                 if proposal.verdict == Verdict::Keep { if let Some(subject) = auto_promote {
                     attempt_auto_promote(spec_path, lab_root, subject, &proposal.candidate); } }
                 continue; }
@@ -404,10 +407,12 @@ pub fn loop_propose(spec_path: &Path, lab_root: &Path, task: &Path, run_limit: O
         narrate(format!("run {}: proposing a candidate", runs + 1));
         match propose(spec_path, lab_root, Some(task)) { Ok(proposal) => { results.push(proposal_json(&proposal));
                 runs += 1;
+                refusal_count = 0;
                 if proposal.verdict == Verdict::Keep { if let Some(subject) = auto_promote {
                     attempt_auto_promote(spec_path, lab_root, subject, &proposal.candidate); } } }
             Err(ProposeError::Refused(message)) => { results.push(serde_json::json!({ "refusal": message }));
                 runs += 1;
+                note_refusal(lab_root, &message, &mut refusal_cause, &mut refusal_count);
                 watch = None;
                 close_when_budget_spent(spec_path, lab_root)?;
                 let mut state = lab.state()?;
@@ -463,6 +468,19 @@ fn refusal_streak(lab: &Lab, generation: &str) -> usize { let mut streak = 0;
             EventBody::ProposalRefused(_) => streak += 1,
             _ => {} } }
     streak }
+fn refusal_cause_key(reason: &str) -> &str {
+    match reason.find(" (") { Some(at) => &reason[..at], None => reason } }
+fn note_refusal(lab_root: &Path, reason: &str, cause: &mut Option<String>, count: &mut usize) {
+    let key = refusal_cause_key(reason);
+    *count = if cause.as_deref() == Some(key) { *count + 1 } else { 1 };
+    *cause = Some(key.to_string());
+    if *count == 3 { append_refusal_feedback(lab_root, reason); } }
+fn append_refusal_feedback(lab_root: &Path, reason: &str) {
+    use std::io::Write;
+    let path = Lab::new(lab_root).root().join("task.md");
+    let written = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        .and_then(|mut file| writeln!(file, "\n## 拒否フィードバック(自動)\nこの理由で3回拒否された: 「{reason}」\n以降の提案はこの指摘に必ず従うこと。"));
+    if let Err(error) = written { log::warn!("task.md refusal feedback append failed: {error}"); } }
 fn close_when_budget_spent(spec_path: &Path, lab_root: &Path) -> Result<()> {
     let (spec, _) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
@@ -2234,6 +2252,33 @@ mod tests {
         assert!(lab.state().unwrap().candidates.is_empty());
         assert!(git::is_clean(&lab.work()).unwrap());
         assert_eq!(git::head(&lab.work()).unwrap(), base);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn loop_appends_refusal_feedback_to_the_lab_task_once_per_cause() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        let task = root.join("task.md");
+        fs::write(&task, "Make it fast.\n").unwrap();
+
+        write_proposer_spec(&spec_path, &base, "fail", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+
+        let run = loop_propose(&spec_path, &lab, &task, Some(4), 0, None).unwrap();
+        assert_eq!((run.stopped, run.runs), (rules::LoopStop::Runs, 4));
+        assert_eq!(run.results.len(), 4);
+        assert!(run.results.iter().all(|result| result.get("refusal").is_some()));
+
+        let lab_task = Lab::new(&lab).root().join("task.md");
+        let written = fs::read_to_string(&lab_task).unwrap();
+        assert_eq!(written.matches("## 拒否フィードバック(自動)").count(), 1);
+        assert!(written.contains("この理由で3回拒否された: 「worker exited with code 3」"), "{written}");
+        assert!(written.contains("以降の提案はこの指摘に必ず従うこと。"));
 
         fs::remove_dir_all(root).unwrap();
     }
