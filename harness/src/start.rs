@@ -55,11 +55,7 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
     let reused = out.join("spec.json").is_file() && out.join("task.md").is_file();
     let mut agent_summary = serde_json::json!({ "reused": true });
     if !reused { let mut agent = load_agent(agent_path.as_deref())?;
-        let scratch = out.join("scratch");
-        std::fs::create_dir_all(&scratch)
-            .map_err(|error| Error::Runner(format!("cannot create {}: {error}", scratch.display())))?;
-        agent.env.insert("TMP".into(), scratch.to_string_lossy().into_owned());
-        agent.env.insert("TEMP".into(), scratch.to_string_lossy().into_owned());
+        draft_env(&mut agent, &out)?;
         agent_summary = serde_json::json!({ "command": agent.command, "timeoutSec": agent.timeout_sec, });
         let prompt = prompt(&subject, &head, &out, &request)?;
         std::fs::create_dir_all(&out)
@@ -109,6 +105,18 @@ fn draft(parsed: &crate::cli::Parsed, subject: &Path, request_path: &Path, out: 
         out.display(), subject.display(), head, spec.objective.metric, proven.base,
         if approve { "; the generation is open" } else { "" } );
     Ok(ExitCode::SUCCESS) }
+fn draft_env(agent: &mut ProposerSpec, out: &Path) -> Result<()> {
+    let scratch = out.join("scratch");
+    std::fs::create_dir_all(&scratch)
+        .map_err(|error| Error::Runner(format!("cannot create {}: {error}", scratch.display())))?;
+    agent.env.insert("TMP".into(), scratch.to_string_lossy().into_owned());
+    agent.env.insert("TEMP".into(), scratch.to_string_lossy().into_owned());
+    let cargo_target = std::env::temp_dir().join("harness-draft-cargo-target");
+    std::fs::create_dir_all(&cargo_target)
+        .map_err(|error| Error::Runner(format!("cannot create {}: {error}", cargo_target.display())))?;
+    agent.env.insert("CARGO_TARGET_DIR".into(), cargo_target.to_string_lossy().into_owned());
+    agent.env.insert("CARGO_BUILD_TARGET_DIR".into(), cargo_target.to_string_lossy().into_owned());
+    Ok(()) }
 fn write_reps(path: &Path, reps: u32) -> Result<()> {
     let bytes = std::fs::read(path)
         .map_err(|error| Error::Runner(format!("cannot reread {}: {error}", path.display())))?;
@@ -310,6 +318,27 @@ mod tests {
         assert_eq!(outcome, ExitCode::SUCCESS);
         assert!(!marker.exists());
 
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn draft_env_points_cargo_target_dirs_outside_the_subject() {
+        let root = std::env::temp_dir().join(format!("harness-start-cargo-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let subject = root.join("subject");
+        std::fs::create_dir_all(&subject).unwrap();
+        let out = root.join("out");
+        let mut agent: ProposerSpec = serde_json::from_slice(b"{}").unwrap();
+        draft_env(&mut agent, &out).unwrap();
+        let cargo_target = std::env::temp_dir().join("harness-draft-cargo-target");
+        let expected = cargo_target.to_string_lossy().into_owned();
+        assert_eq!(agent.env.get("CARGO_TARGET_DIR").unwrap(), &expected);
+        assert_eq!(agent.env.get("CARGO_BUILD_TARGET_DIR").unwrap(), &expected);
+        assert!(cargo_target.is_dir());
+        assert!(!inside(&cargo_target, &subject));
+        assert!(!inside(&cargo_target, &out));
+        assert_eq!(agent.env.get("TMP").unwrap(), &out.join("scratch").to_string_lossy().into_owned());
+        assert_eq!(agent.env.get("TEMP").unwrap(), &out.join("scratch").to_string_lossy().into_owned());
         std::fs::remove_dir_all(&root).ok();
     }
 }
