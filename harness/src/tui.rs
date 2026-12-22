@@ -2,7 +2,8 @@ use std::io::{Stdout, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::lab::Lab;
-use crossterm::event::{Event as TermEvent, KeyCode, KeyEventKind};
+use crate::spec::Spec;
+use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use harness_core::event::{Event, EventBody};
 use harness_core::state::{Candidate, CandidateStatus, State};
@@ -10,21 +11,34 @@ use harness_core::{Error, Result};
 use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Style, Stylize};
-use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState, Wrap};
 use ratatui::{Frame, Terminal};
-use crate::spec::Spec;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Focus { Candidates, Events }
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    Quit,
+    Request(String),
+    Promote(String),
+    Close(String),
+}
+
+#[derive(Debug, Clone)]
 pub struct LabView {
     pub name: String,
-    pub readable: bool,
-    pub state_word: String,
-    pub close_reason: String,
-    pub candidate_total: usize,
+    pub status: String,
+    pub generation: String,
+    pub objective: String,
+    pub baseline: String,
     pub frontier: String,
+    pub frontier_word: String,
+    pub candidate_total: usize,
+    pub max_iterations: u32,
+    pub max_seconds: u64,
     pub spent_seconds: f64,
+    pub tokens_in: u64,
+    pub tokens_out: u64,
+    pub context: u64,
     pub goal: String,
     pub target: String,
     pub pending_keep: Option<String>,
@@ -32,70 +46,238 @@ pub struct LabView {
     pub candidate_lines: Vec<String>,
     pub event_lines: Vec<String>,
 }
-impl LabView {
-    fn unreadable(name: String) -> Self { Self { name, readable: false, state_word: "(unreadable)".into(),
-        close_reason: "-".into(), candidate_total: 0, frontier: "-".into(), spent_seconds: 0.0,
-        goal: "-".into(), target: "-".into(), pending_keep: None,
-        info: vec!["(unreadable)".into()], candidate_lines: Vec::new(), event_lines: Vec::new() } }
+
+#[derive(Debug)]
+pub struct App {
+    labs_root: PathBuf,
+    subject: PathBuf,
+    labs: Vec<LabView>,
+    selected: usize,
+    table_state: TableState,
+    notice: String,
+    input: Option<String>,
 }
+
+impl App {
+    pub fn new(labs_root: &Path, subject: &Path) -> App {
+        let mut app = App {
+            labs_root: labs_root.to_path_buf(),
+            subject: subject.to_path_buf(),
+            labs: Vec::new(),
+            selected: 0,
+            table_state: TableState::default(),
+            notice: String::new(),
+            input: None,
+        };
+        app.reload();
+        app
+    }
+
+    pub fn reload(&mut self) {
+        let previous = self.selected_lab();
+        self.labs = list_labs(&self.labs_root);
+        if let Some(name) = previous {
+            if let Some(index) = self.labs.iter().position(|lab| lab.name == name) {
+                self.selected = index;
+            } else if self.selected >= self.labs.len() {
+                self.selected = self.labs.len().saturating_sub(1);
+            }
+        } else if self.selected >= self.labs.len() {
+            self.selected = self.labs.len().saturating_sub(1);
+        }
+        self.table_state.select((!self.labs.is_empty()).then_some(self.selected));
+    }
+
+    pub fn selected(&self) -> Option<usize> {
+        if self.labs.is_empty() { None } else { Some(self.selected) }
+    }
+
+    pub fn selected_lab(&self) -> Option<String> {
+        self.labs.get(self.selected).map(|lab| lab.name.clone())
+    }
+
+    pub fn key(&mut self, key: KeyEvent) -> Effect {
+        if let Some(line) = self.input.as_mut() {
+            match key.code {
+                KeyCode::Char(c) => { line.push(c); }
+                KeyCode::Backspace => { line.pop(); }
+                KeyCode::Esc => {
+                    self.input = None;
+                    self.notice.clear();
+                }
+                KeyCode::Enter => {
+                    let line = self.input.take().unwrap_or_default();
+                    let request = line.trim().to_string();
+                    if !request.is_empty() {
+                        self.notice.clear();
+                        return Effect::Request(request);
+                    }
+                }
+                _ => {}
+            }
+            return Effect::None;
+        }
+        match key.code {
+            KeyCode::Char('q') => Effect::Quit,
+            KeyCode::Char('r') => {
+                self.reload();
+                Effect::None
+            }
+            KeyCode::Char('n') => {
+                self.input = Some(String::new());
+                self.notice = "request: (type the lab request in one line; Enter starts the drafting agent, Esc cancels)".into();
+                Effect::None
+            }
+            KeyCode::Char('p') => self.selected_lab().map(Effect::Promote).unwrap_or(Effect::None),
+            KeyCode::Char('c') => self.selected_lab().map(Effect::Close).unwrap_or(Effect::None),
+            KeyCode::Down => {
+                if self.selected + 1 < self.labs.len() {
+                    self.selected += 1;
+                    self.table_state.select(Some(self.selected));
+                }
+                Effect::None
+            }
+            KeyCode::Up => {
+                self.selected = self.selected.saturating_sub(1);
+                self.table_state.select((!self.labs.is_empty()).then_some(self.selected));
+                Effect::None
+            }
+            _ => Effect::None,
+        }
+    }
+
+    pub fn render(&mut self, frame: &mut Frame) {
+        let areas = Layout::vertical([
+            Constraint::Percentage(30),
+            Constraint::Length(1),
+            Constraint::Min(10),
+            Constraint::Length(1),
+        ])
+        .split(frame.area());
+        let header = Row::new([
+            "lab", "status", "generation", "candidates", "baseline", "frontier", "objective", "budget",
+            "usage", "goal",
+        ])
+        .bold();
+        let widths = [
+            Constraint::Length(16),
+            Constraint::Length(8),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(10),
+            Constraint::Length(18),
+            Constraint::Length(16),
+            Constraint::Length(22),
+            Constraint::Min(10),
+        ];
+        let rows: Vec<Row> = self.labs.iter().map(|lab| {
+            Row::new(vec![
+                Cell::from(lab.name.clone()),
+                Cell::from(lab.status.clone()),
+                Cell::from(lab.generation.clone()),
+                Cell::from(lab.candidate_total.to_string()),
+                Cell::from(lab.baseline.clone()),
+                Cell::from(lab.frontier.clone()),
+                Cell::from(lab.objective.clone()),
+                Cell::from(format!(
+                    "{:.1}s {}/{}",
+                    lab.spent_seconds, lab.candidate_total, lab.max_iterations
+                )),
+                Cell::from(format!("{} / {} / {}", lab.tokens_in, lab.tokens_out, lab.context)),
+                Cell::from(lab.goal.clone()),
+            ])
+        }).collect();
+        let table = Table::new(rows, widths)
+            .header(header)
+            .block(Block::bordered().title("labs"))
+            .row_highlight_style(Style::new().reversed());
+        frame.render_stateful_widget(table, areas[0], &mut self.table_state);
+        let line = match self.input.as_deref() {
+            Some(line) => format!("request: {line}_"),
+            None => self.notice.clone(),
+        };
+        frame.render_widget(Paragraph::new(line), areas[1]);
+        let detail_text = self.labs.get(self.selected).map(detail).unwrap_or_else(|| "no labs".into());
+        frame.render_widget(
+            Paragraph::new(detail_text)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title("detail (candidates + events)")),
+            areas[2],
+        );
+        frame.render_widget(
+            Paragraph::new("q quit  r reload  n new request  p promote  c close  up/down select"),
+            areas[3],
+        );
+    }
+
+    fn drive(&mut self, terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<Option<String>> {
+        loop {
+            terminal.draw(|frame| self.render(frame))?;
+            if !crossterm::event::poll(Duration::from_millis(1000))? {
+                self.reload();
+                continue;
+            }
+            let effect = match crossterm::event::read()? {
+                TermEvent::Key(key) if key.kind == KeyEventKind::Press => self.key(key),
+                _ => continue,
+            };
+            match effect {
+                Effect::None => {}
+                Effect::Quit => return Ok(None),
+                Effect::Request(line) => return Ok(Some(line)),
+                Effect::Promote(_) | Effect::Close(_) => {
+                    let outcome = perform(&effect, &self.labs_root, &self.subject);
+                    self.notice = match &effect {
+                        Effect::Promote(name) => match outcome {
+                            Ok(()) => format!("promoted {name}"),
+                            Err(error) => error.to_string(),
+                        },
+                        Effect::Close(name) => match outcome {
+                            Ok(()) => format!("closed {name}"),
+                            Err(error) => error.to_string(),
+                        },
+                        _ => String::new(),
+                    };
+                    self.reload();
+                }
+            }
+        }
+    }
+}
+
+pub fn perform(effect: &Effect, labs_root: &Path, subject: &Path) -> Result<()> {
+    match effect {
+        Effect::Promote(name) => {
+            let lab = Lab::new(labs_root.join(name));
+            crate::operations::promote(&lab.spec(), lab.root(), subject, true)?;
+            Ok(())
+        }
+        Effect::Close(name) => {
+            crate::operations::close_generation(&labs_root.join(name))?;
+            Ok(())
+        }
+        Effect::None | Effect::Quit | Effect::Request(_) => Ok(()),
+    }
+}
+
 pub fn run(labs_root: &Path, subject: &Path) -> Result<()> {
     let mut stdout = std::io::stdout();
     crossterm::terminal::enable_raw_mode()?;
     crossterm::execute!(stdout, EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
-    let outcome = drive(&mut terminal, labs_root, subject);
+    let mut app = App::new(labs_root, subject);
+    let outcome = app.drive(&mut terminal);
     crossterm::terminal::disable_raw_mode()?;
     crossterm::execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
-    outcome
-}
-fn drive(terminal: &mut Terminal<CrosstermBackend<Stdout>>, labs_root: &Path, subject: &Path) -> Result<()> {
-    let mut labs = list_labs(labs_root);
-    let mut selected = 0usize;
-    let mut focus = Focus::Candidates;
-    let mut notice = String::new();
-    let mut table_state = TableState::default();
-    let mut input: Option<String> = None;
-    table_state.select((!labs.is_empty()).then_some(0));
-    loop {
-        terminal.draw(|frame| ui(frame, &labs, selected, focus, &notice, &mut table_state, input.as_deref()))?;
-        if !crossterm::event::poll(Duration::from_millis(200))? { continue; }
-        if let TermEvent::Key(key) = crossterm::event::read()? {
-            if key.kind != KeyEventKind::Press { continue; }
-            if let Some(line) = input.as_mut() {
-                match key.code {
-                    KeyCode::Char(c) => line.push(c),
-                    KeyCode::Backspace => { line.pop(); }
-                    KeyCode::Esc => { input = None; notice.clear(); }
-                    KeyCode::Enter => {
-                        let request = std::mem::take(&mut input).unwrap_or_default();
-                        input = None;
-                        if !request.trim().is_empty() {
-                            return start_from_request(terminal, labs_root, subject, request.trim()); } }
-                    _ => {} }
-                continue; }
-            match key.code {
-                KeyCode::Char('q') => return Ok(()),
-                KeyCode::Char('r') => { labs = list_labs(labs_root); reload(&labs, &mut selected, &mut table_state); }
-                KeyCode::Char('n') => { input = Some(String::new()); notice = "request: (type the lab request in one line; Enter starts the drafting agent, Esc cancels)".into(); }
-                KeyCode::Char('p') => { notice = if let Some(lab) = labs.get(selected) {
-                        match promote_pending(labs_root, subject, &lab.name) {
-                            Ok(commit) => format!("promoted {}", commit.get(..8).unwrap_or(&commit)),
-                            Err(error) => error.to_string(),
-                        }
-                    } else { String::new() };
-                    labs = list_labs(labs_root); reload(&labs, &mut selected, &mut table_state); }
-                KeyCode::Down => { if selected + 1 < labs.len() { selected += 1; table_state.select(Some(selected)); } }
-                KeyCode::Up => { selected = selected.saturating_sub(1); table_state.select(Some(selected)); }
-                KeyCode::Tab => focus = if focus == Focus::Candidates { Focus::Events } else { Focus::Candidates },
-                _ => {}
-            }
-        }
+    match outcome? {
+        Some(request) => start_from_request(labs_root, subject, &request),
+        None => Ok(()),
     }
 }
-fn start_from_request(terminal: &mut Terminal<CrosstermBackend<Stdout>>, labs_root: &Path, subject: &Path, request: &str) -> Result<()> {
-    crossterm::terminal::disable_raw_mode()?;
-    crossterm::execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+
+fn start_from_request(labs_root: &Path, subject: &Path, request: &str) -> Result<()> {
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let harness_root = labs_root.parent().unwrap_or(labs_root);
     let requests = harness_root.join("requests");
@@ -111,137 +293,186 @@ fn start_from_request(terminal: &mut Terminal<CrosstermBackend<Stdout>>, labs_ro
     let subject_text = subject.display().to_string();
     let out_text = out.display().to_string();
     let request_text = request_path.display().to_string();
-    let outcome = crate::start::command(&["--subject".into(), subject_text, "--request".into(), request_text,
-        "--out".into(), out_text, "--approve".into()]);
+    let outcome = crate::start::command(&[
+        "--subject".into(),
+        subject_text,
+        "--request".into(),
+        request_text,
+        "--out".into(),
+        out_text,
+        "--approve".into(),
+    ]);
     match outcome {
         Ok(_) => println!("\nthe lab is open at {}; run `harness tui` to watch it", out.display()),
-        Err(error) => println!("\nthe start failed: {error}\nrun `harness tui` to go back"), }
-    Ok(()) }
-fn reload(labs: &[LabView], selected: &mut usize, table_state: &mut TableState) {
-    *selected = (*selected).min(labs.len().saturating_sub(1));
-    table_state.select((!labs.is_empty()).then_some(*selected));
-}
-fn ui(frame: &mut Frame, labs: &[LabView], selected: usize, focus: Focus, notice: &str, table_state: &mut TableState, input: Option<&str>) {
-    let areas = Layout::vertical([Constraint::Percentage(45), Constraint::Length(1), Constraint::Min(10)])
-        .split(frame.area());
-    let header = Row::new(["lab", "generation", "close", "candidates", "frontier", "seconds"]).bold();
-    let widths = [Constraint::Length(24), Constraint::Length(14), Constraint::Length(12),
-        Constraint::Length(11), Constraint::Length(16), Constraint::Length(10)];
-    let rows = labs.iter().map(|lab| Row::new(vec![
-        Cell::from(lab.name.clone()), Cell::from(lab.state_word.clone()),
-        Cell::from(lab.close_reason.clone()), Cell::from(lab.candidate_total.to_string()),
-        Cell::from(lab.frontier.clone()), Cell::from(format!("{:.1}", lab.spent_seconds))]));
-    let table = Table::new(rows, widths).header(header)
-        .block(Block::bordered().title("labs (r: reload, n: new lab, p: promote, q: quit)"))
-        .row_highlight_style(Style::new().reversed());
-    frame.render_stateful_widget(table, areas[0], table_state);
-    let line = match input {
-        Some(line) => format!("request: {line}_"),
-        None => notice.to_string(),
-    };
-    frame.render_widget(Paragraph::new(line), areas[1]);
-    let detail = labs.get(selected).map(|lab| detail(lab, focus)).unwrap_or_else(|| "no labs".into());
-    let title = if focus == Focus::Candidates { "detail (candidates | tab: events | p: promote)" }
-        else { "detail (events | tab: candidates | p: promote)" };
-    frame.render_widget(Paragraph::new(detail).block(Block::bordered().title(title)), areas[2]);
-}
-fn detail(lab: &LabView, focus: Focus) -> String {
-    let mut lines = lab.info.clone();
-    match focus {
-        Focus::Candidates => { lines.push(format!("candidates ({} shown)", lab.candidate_lines.len()));
-            lines.extend(lab.candidate_lines.iter().cloned()); }
-        Focus::Events => { lines.push("events".into());
-            lines.extend(lab.event_lines.iter().cloned()); }
+        Err(error) => println!("\nthe start failed: {error}\nrun `harness tui` to go back"),
     }
+    Ok(())
+}
+
+fn detail(lab: &LabView) -> String {
+    let mut lines = lab.info.clone();
+    lines.push(format!("candidates ({} shown)", lab.candidate_lines.len()));
+    lines.extend(lab.candidate_lines.iter().cloned());
+    lines.push("events".into());
+    lines.extend(lab.event_lines.iter().cloned());
     lines.join("\n")
 }
+
 pub fn list_labs(labs_root: &Path) -> Vec<LabView> {
-    let mut names: Vec<PathBuf> = match std::fs::read_dir(labs_root) {
-        Ok(entries) => entries.filter_map(|entry| entry.ok()).map(|entry| entry.path())
-            .filter(|path| path.is_dir()).collect(),
-        Err(_) => return Vec::new(),
-    };
-    names.sort();
-    names.iter().map(|path| lab_view(path)).collect()
+    crate::overview::list(labs_root)
+        .into_iter()
+        .map(|line| lab_view(labs_root, line))
+        .collect()
 }
-fn lab_view(path: &Path) -> LabView {
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let Ok(spec_text) = std::fs::read_to_string(path.join("spec.json"))
-        .and_then(|text| serde_json::from_str::<Spec>(&text).map_err(|_| std::io::Error::other("spec"))) else {
-        return LabView::unreadable(name); };
-    let Ok(state_text) = std::fs::read(path.join("state.json"))
-        .and_then(|bytes| serde_json::from_slice::<State>(&bytes).map_err(|_| std::io::Error::other("state"))) else {
-        return LabView::unreadable(name); };
-    let events = match harness_core::log::load(&path.join("events.jsonl")) { Ok(events) => events,
-        Err(_) => return LabView::unreadable(name) };
-    let (generation_id, generation) = match state_text.current_generation.as_ref()
-        .and_then(|id| state_text.generations.get(id)) {
-        Some(generation) => (state_text.current_generation.clone().unwrap(), generation),
-        None => match state_text.generations.iter().next_back() {
-            Some((id, generation)) => (id.clone(), generation), None => return LabView::unreadable(name) } };
-    let objective = spec_text.objective.metric.clone();
-    let goal = task_goal(path);
-    let target = spec_text.objective.target.map(|value| value.to_string()).unwrap_or_else(|| "-".into());
-    let pending = pending_keep(&state_text).map(|candidate| candidate.id.clone());
-    let baseline = generation.baseline_epochs.last().and_then(|epoch| epoch_value(epoch, &objective));
-    let frontier_candidate = state_text.frontier.as_ref().and_then(|id| state_text.candidates.get(id));
-    let frontier_value = frontier_candidate.and_then(|candidate| candidate_value(candidate, &objective));
-    let frontier_word = frontier_candidate.map(|candidate| crate::worker::word(candidate.status)).unwrap_or_else(|| "-".into());
+
+fn lab_view(labs_root: &Path, line: crate::overview::LabLine) -> LabView {
+    let path = labs_root.join(&line.name);
+    let spec = Spec::load(&path.join("spec.json")).ok().map(|(spec, _)| spec);
+    let events = harness_core::log::load(&path.join("events.jsonl")).unwrap_or_default();
+    let lab = Lab::new(&path);
+    let state = lab.state().ok();
+    let chosen_id = state.as_ref().and_then(|state| {
+        if let Some(id) = &state.current_generation {
+            if state.generations.contains_key(id) {
+                return Some(id.clone());
+            }
+        }
+        state.generations.values().max_by_key(|generation| generation.opened_at.clone())
+            .map(|generation| generation.id.clone())
+    });
+    let generation_id = chosen_id.clone().unwrap_or_else(|| "-".into());
+    let generation = chosen_id.as_deref().and_then(|id| state.as_ref()?.generations.get(id));
+    let metric = spec.as_ref().map(|spec| spec.objective.metric.clone()).unwrap_or_else(|| "-".into());
+    let direction = spec.as_ref().map(|spec| crate::worker::word(spec.objective.direction))
+        .unwrap_or_else(|| "-".into());
+    let objective = format!("{metric} {direction}");
+    let goal = task_goal(&path);
+    let target = spec.as_ref().and_then(|spec| spec.objective.target)
+        .map(|value| value.to_string()).unwrap_or_else(|| "-".into());
+    let baseline_value = generation.and_then(|generation| generation.baseline_epochs.last())
+        .and_then(|epoch| epoch_value(epoch, &metric));
+    let frontier_candidate = state.as_ref()
+        .and_then(|state| state.frontier.as_ref().and_then(|id| state.candidates.get(id)));
+    let frontier_word = frontier_candidate.map(|candidate| crate::worker::word(candidate.status))
+        .unwrap_or_else(|| "-".into());
+    let frontier_value = frontier_candidate.and_then(|candidate| candidate_value(candidate, &metric));
+    let baseline = number_text(baseline_value);
+    let frontier = number_text(frontier_value);
+    let candidates = chosen_id.as_deref().filter(|_| state.is_some())
+        .map(|generation| state.as_ref().unwrap().candidates_of(generation))
+        .unwrap_or_default();
+    let candidate_total = candidates.len();
+    let pending_keep = candidates.iter().rev().find(|candidate| candidate.status == CandidateStatus::Keep)
+        .map(|candidate| candidate.id.clone());
+    let max_iterations = generation.map(|generation| generation.budget.max_iterations)
+        .or_else(|| spec.as_ref().map(|spec| spec.generation.budget.max_iterations))
+        .unwrap_or(0);
+    let max_seconds = generation.map(|generation| generation.budget.max_seconds)
+        .or_else(|| spec.as_ref().map(|spec| spec.generation.budget.max_seconds))
+        .unwrap_or(0);
+    let spent_seconds = generation.map(|generation| generation.spent_seconds).unwrap_or(0.0);
+    let mut tokens_in = 0u64;
+    let mut tokens_out = 0u64;
+    let mut context = 0u64;
+    for event in &events {
+        if let EventBody::WorkerUsage(payload) = &event.body {
+            tokens_in += payload.tokens_in;
+            tokens_out += payload.tokens_out;
+            context += payload.context;
+        }
+    }
+    let status_line = if line.status == "open" {
+        "status open".to_string()
+    } else {
+        format!("status {} {}", line.status, line.detail)
+    };
     let mut info = vec![
-        format!("lab {name}"),
-        format!("objective {} ({}) baseline={} frontier={}", objective,
-            crate::worker::word(spec_text.objective.direction),
-            baseline.map(|value| value.to_string()).unwrap_or_else(|| "-".into()),
-            frontier_value.map(|value| value.to_string()).unwrap_or_else(|| "-".into())),
-        format!("budget iterations {}/{} seconds {:.1}/{}", candidate_total(&state_text, &generation_id),
-            generation.budget.max_iterations, generation.spent_seconds, generation.budget.max_seconds),
-        format!("refusals {}", generation.refusals),
+        format!("lab {}", line.name),
+        status_line,
+        format!("generation {generation_id} frontier {frontier_word}"),
+        format!("objective {objective} baseline={baseline} frontier={frontier}"),
+        format!(
+            "budget iterations {candidate_total}/{max_iterations} seconds {:.1}/{max_seconds}",
+            spent_seconds
+        ),
+        format!("usage tokens in {tokens_in} out {tokens_out} context {context}"),
+        format!("goal {goal}"),
+        format!("target {target}"),
+        match &pending_keep {
+            Some(id) => format!("pending keep {id}"),
+            None => "pending keep -".into(),
+        },
+        format!("refusals {}", generation.map(|generation| generation.refusals).unwrap_or(0)),
     ];
-    if let Some(reason) = &generation.last_refusal { info.push(format!("last refusal {reason}")); }
-    info.push(format!("goal {goal}"));
-    info.push(format!("target {target}"));
-    match &pending { Some(id) => info.push(format!("pending keep {id}")), None => info.push("pending keep -".into()) }
-    let mut candidates = state_text.candidates_of(&generation_id);
-    candidates.reverse();
-    let candidate_lines: Vec<String> = candidates.iter().take(10).map(|candidate| {
-        format!("{} {} {} {} {}", candidate.seq, candidate.id, crate::worker::word(candidate.status),
+    if let Some(reason) = generation.and_then(|generation| generation.last_refusal.clone()) {
+        info.push(format!("last refusal {reason}"));
+    }
+    let mut candidate_slice: Vec<&Candidate> = candidates;
+    candidate_slice.reverse();
+    let candidate_lines: Vec<String> = candidate_slice.iter().take(10).map(|candidate| {
+        format!(
+            "{} {} {} {} {}",
+            candidate.seq,
+            candidate.id,
+            crate::worker::word(candidate.status),
             candidate.commit.get(..8).unwrap_or(&candidate.commit),
-            candidate_value(candidate, &objective).map(|value| value.to_string()).unwrap_or_else(|| "-".into()))
+            number_text(candidate_value(candidate, &metric))
+        )
     }).collect();
     let event_lines: Vec<String> = events.iter().rev().take(5).rev().map(event_line).collect();
-    LabView { name, readable: true, state_word: crate::worker::word(generation.status),
-        close_reason: generation.close_reason.map(crate::worker::word).unwrap_or_else(|| "-".into()),
-        candidate_total: candidate_total(&state_text, &generation_id), frontier: frontier_word,
-        spent_seconds: generation.spent_seconds, goal, target, pending_keep: pending,
-        info, candidate_lines, event_lines }
+    LabView {
+        name: line.name,
+        status: line.status,
+        generation: generation_id,
+        objective,
+        baseline,
+        frontier,
+        frontier_word,
+        candidate_total,
+        max_iterations,
+        max_seconds,
+        spent_seconds,
+        tokens_in,
+        tokens_out,
+        context,
+        goal,
+        target,
+        pending_keep,
+        info,
+        candidate_lines,
+        event_lines,
+    }
 }
+
+fn number_text(value: Option<f64>) -> String {
+    value.map(|value| value.to_string()).unwrap_or_else(|| "-".into())
+}
+
 fn task_goal(lab_root: &Path) -> String {
-    std::fs::read_to_string(lab_root.join("control").join("task.md"))
-        .ok().and_then(|text| goal_line(&text)).unwrap_or_else(|| "-".into())
+    let candidates = [lab_root.join("control").join("task.md"), lab_root.join("task.md")];
+    for path in candidates {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Some(line) = goal_line(&text) {
+                return line;
+            }
+        }
+    }
+    "-".into()
 }
+
 fn goal_line(text: &str) -> Option<String> {
     text.lines().map(str::trim).find(|line| !line.is_empty())
         .map(|line| line.trim_start_matches('#').trim().to_string())
 }
-fn pending_keep(state: &State) -> Option<&Candidate> {
-    let generation = state.current_generation.as_ref()
-        .or_else(|| state.generations.keys().next_back())?;
-    state.candidates_of(generation).into_iter().rev()
-        .find(|candidate| candidate.status == CandidateStatus::Keep)
-}
-pub fn promote_pending(labs_root: &Path, subject: &Path, lab: &str) -> Result<String> {
-    let lab = Lab::new(labs_root.join(lab));
-    if pending_keep(&lab.state()?).is_none() {
-        return Err(Error::Runner(format!(
-            "{} holds no keep awaiting promotion", lab.root().display() ))); }
-    crate::operations::promote(&lab.spec(), lab.root(), subject, true)
-}
-fn candidate_total(state: &State, generation: &str) -> usize {
-    state.candidates.values().filter(|candidate| candidate.generation == generation).count() }
+
 fn epoch_value(epoch: &harness_core::state::BaselineEpoch, objective: &str) -> Option<f64> {
-    epoch.metrics.iter().find(|metric| metric.name == objective).map(|metric| metric.value) }
+    epoch.metrics.iter().find(|metric| metric.name == objective).map(|metric| metric.value)
+}
+
 fn candidate_value(candidate: &Candidate, objective: &str) -> Option<f64> {
-    candidate.metrics.iter().find(|metric| metric.name == objective).map(|metric| metric.value) }
+    candidate.metrics.iter().find(|metric| metric.name == objective).map(|metric| metric.value)
+}
+
 fn event_line(event: &Event) -> String {
     match &event.body {
         EventBody::GenerationOpened(payload) => format!("generation_opened {} {}",
@@ -259,15 +490,15 @@ fn event_line(event: &Event) -> String {
             payload.tokens_in, payload.tokens_out, payload.context),
     }
 }
-pub fn missing_labs_root(parent: &str) -> Error {
-    Error::Runner(format!("{parent} holds no .harness/labs to show"))
-}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-
-    fn temp_root() -> PathBuf { std::env::temp_dir().join(format!("harness-tui-{}", uuid::Uuid::new_v4())) }
+    use crossterm::event::KeyModifiers;
+    use harness_core::result::{Direction, GateResult, Metric};
+    use harness_core::state::{Budget, ModelState, Scope, TransformClass};
+    use ratatui::backend::TestBackend;
+    use std::collections::BTreeMap;
 
     const SPEC: &str = r#"{
         "schemaVersion": 1,
@@ -275,249 +506,182 @@ mod tests {
             "maxIterations": 5, "maxSeconds": 60, "maxTokens": 1000, "revisionCap": 2 },
             "scope": { "universe": ["result.json"], "current": ["result.json"] } },
         "objective": { "metric": "latency_ms", "direction": "lower", "reps": 3,
-            "minEffect": 1.0, "maxRelativeSpread": 0.25 },
+            "minEffect": 0.02, "maxRelativeSpread": 0.25 },
         "oracle": { "command": ["echo"], "timeoutSec": 30 },
-        "gate": { "command": [], "timeoutSec": 30 }
+        "gate": { "command": ["echo"], "timeoutSec": 30 }
     }"#;
 
-    const STATE: &str = r#"{
-        "generations": { "g1": { "id": "g1", "status": "open", "class": "tune", "specHash": "s",
-            "oracleHash": "o", "gateHash": "g", "baseCommit": "abc",
-            "baselineEpochs": [ { "epoch": 0, "reps": 3, "metrics": [
-                { "name": "latency_ms", "value": 10.0, "direction": "lower" } ],
-                "mad": { "latency_ms": 0.5 }, "modelState": { "kind": "unloaded" } } ],
-            "budget": { "maxIterations": 5, "maxSeconds": 60, "maxTokens": 1000, "revisionCap": 2 },
-            "scope": { "universe": [], "current": [] }, "spentSeconds": 12.5, "refusals": 1,
-            "lastRefusal": "worker timed out" } },
-        "candidates": {
-            "c1": { "id": "c1", "generation": "g1", "commit": "1111111222233334444", "parent": null,
-                "revises": null, "status": "keep", "metrics": [
-                    { "name": "latency_ms", "value": 8.0, "direction": "lower" } ],
-                "gate": { "status": "pass", "failures": [] }, "baselineEpoch": 0, "seq": 1 },
-            "c2": { "id": "c2", "generation": "g1", "commit": "2222222111133334444", "parent": "c1",
-                "revises": "c1", "status": "reject_metric", "metrics": [
-                    { "name": "latency_ms", "value": 9.0, "direction": "lower" } ],
-                "gate": { "status": "pass", "failures": [] }, "baselineEpoch": 0, "seq": 2 } },
-        "currentGeneration": "g1", "frontier": "c1"
-    }"#;
-
-    fn event_line_json(kind: &str, payload: &str) -> String {
-        format!(r#"{{"schemaVersion":1,"eventId":"e-{kind}","at":"2026-12-01T00:00:00Z","generation":"g1","type":"{kind}","payload":{payload}}}"#)
+    fn temp_root() -> PathBuf {
+        std::env::temp_dir().join(format!("harness-tui-{}", uuid::Uuid::new_v4()))
     }
 
-    fn write_lab(lab: &Path, events: &[String]) {
-        write_lab_files(lab, SPEC, STATE, events);
+    fn metric(value: f64) -> Metric {
+        Metric { name: "latency_ms".into(), value, unit: None, direction: Direction::Lower }
     }
 
-    fn write_lab_files(lab: &Path, spec: &str, state: &str, events: &[String]) {
-        fs::create_dir_all(lab).unwrap();
-        fs::write(lab.join("spec.json"), spec).unwrap();
-        fs::write(lab.join("state.json"), state).unwrap();
-        fs::write(lab.join("events.jsonl"), events.join("\n") + "\n").unwrap();
+    fn append(lab: &Path, state: &mut State, generation: Option<&str>, body: EventBody) {
+        let event = Event::with_generation(generation.map(str::to_string), body).unwrap();
+        Lab::new(lab).append(state, event).unwrap();
     }
 
-    fn write_task(lab: &Path, text: &str) {
-        fs::create_dir_all(lab.join("control")).unwrap();
-        fs::write(lab.join("control").join("task.md"), text).unwrap();
+    fn write_lab(lab: &Path) {
+        std::fs::create_dir_all(lab).unwrap();
+        std::fs::write(lab.join("spec.json"), SPEC).unwrap();
+        let mut state = State::default();
+        let budget = Budget { max_iterations: 5, max_seconds: 60, max_tokens: 1000, revision_cap: 2 };
+        append(lab, &mut state, Some("g1"), EventBody::GenerationOpened(
+            harness_core::event::GenerationOpened {
+                id: "g1".into(), class: TransformClass::Tune, spec_hash: "s".into(),
+                oracle_hash: "o".into(), gate_hash: "g".into(), base_commit: "abc".into(),
+                budget, scope: Scope::default(),
+            }));
+        append(lab, &mut state, Some("g1"), EventBody::BaselineMeasured(
+            harness_core::event::BaselineMeasured {
+                epoch: 0, reps: 3, metrics: vec![metric(10.0)],
+                mad: BTreeMap::from([("latency_ms".to_string(), 0.5)]),
+                model_state: ModelState::Unloaded,
+            }));
+        append(lab, &mut state, Some("g1"), EventBody::CandidateProposed(
+            harness_core::event::CandidateProposed {
+                id: "c1".into(), commit: "1111111222233334444".into(), parent: None, revises: None,
+            }));
+        append(lab, &mut state, Some("g1"), EventBody::CandidateMeasured(
+            harness_core::event::CandidateMeasured {
+                id: "c1".into(), metrics: vec![metric(8.0)], gate: GateResult::default(),
+                baseline_epoch: 0, failed_checks: vec![],
+            }));
+        append(lab, &mut state, Some("g1"), EventBody::CandidateVerdict(
+            harness_core::event::CandidateVerdict { id: "c1".into(), verdict: harness_core::state::Verdict::Keep }));
+        append(lab, &mut state, Some("g1"), EventBody::WorkerUsage(
+            harness_core::event::WorkerUsage { tokens_in: 1000, tokens_out: 200, context: 5000 }));
+        append(lab, &mut state, Some("g1"), EventBody::ProposalRefused(
+            harness_core::event::ProposalRefused { reason: "worker was silent".into() }));
     }
 
-    fn spec_with_target(target: Option<f64>) -> String {
-        let mut value = serde_json::json!({
-            "schemaVersion": 1,
-            "generation": { "class": "tune", "baseCommit": "abc", "budget": {
-                "maxIterations": 5, "maxSeconds": 60, "maxTokens": 1000, "revisionCap": 2 },
-                "scope": { "universe": ["result.json"], "current": ["result.json"] } },
-            "objective": { "metric": "latency_ms", "direction": "lower", "reps": 3,
-                "minEffect": 0.02, "maxRelativeSpread": 0.1 },
-            "oracle": { "command": ["echo"], "timeoutSec": 30, "network": "offline" },
-            "gate": { "command": ["echo"], "timeoutSec": 30 }
-        });
-        if let Some(target) = target { value["objective"]["target"] = serde_json::json!(target); }
-        value.to_string()
-    }
-
-    fn measured_events(class: &str, verdict: &str) -> Vec<String> {
-        let opened = serde_json::json!({"id":"g1","class":class,"specHash":"s","oracleHash":"o",
-            "gateHash":"g","baseCommit":"abc","budget":{
-            "maxIterations":5,"maxSeconds":60,"maxTokens":1000,"revisionCap":2},
-            "scope":{"universe":[],"current":[]}}).to_string();
-        let baseline = serde_json::json!({"epoch":0,"reps":3,"metrics":[
-            {"name":"latency_ms","value":10.0,"direction":"lower"}],
-            "mad":{"latency_ms":0.5},"modelState":{"kind":"unloaded"}}).to_string();
-        let proposed = serde_json::json!({"id":"c1","commit":"1111111222233334444"}).to_string();
-        let measured = serde_json::json!({"id":"c1","metrics":[
-            {"name":"latency_ms","value":8.0,"direction":"lower"}],
-            "gate":{"status":"pass","failures":[]},"baselineEpoch":0}).to_string();
-        let verdict_json = serde_json::json!({"id":"c1","verdict":verdict}).to_string();
-        vec![
-            event_line_json("generation_opened", &opened),
-            event_line_json("baseline_measured", &baseline),
-            event_line_json("candidate_proposed", &proposed),
-            event_line_json("candidate_measured", &measured),
-            event_line_json("candidate_verdict", &verdict_json),
-        ]
-    }
-
-    fn fixture_events() -> Vec<String> {
-        vec![
-            event_line_json("generation_opened",
-                r#"{"id":"g1","class":"tune","specHash":"s","oracleHash":"o","gateHash":"g","baseCommit":"abc","budget":{"maxIterations":5,"maxSeconds":60,"maxTokens":1000,"revisionCap":2},"scope":{"universe":[],"current":[]}}"#),
-            event_line_json("budget_spent", r#"{"seconds":1.5}"#),
-            event_line_json("budget_spent", r#"{"seconds":2.0}"#),
-            event_line_json("candidate_proposed", r#"{"id":"c1","commit":"1111111222233334444"}"#),
-            event_line_json("candidate_verdict", r#"{"id":"c1","verdict":"keep"}"#),
-            event_line_json("proposal_refused", r#"{"reason":"worker was silent"}"#),
-        ]
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::empty())
     }
 
     #[test]
-    fn tui_shows_the_task_goal() {
+    fn lists_every_lab_and_folds_events() {
         let root = temp_root();
-        let lab = root.join("alpha");
-        write_lab(&lab, &fixture_events());
-        write_task(&lab, "# Core 6: the harness stops hoarding build artifacts and prunes stale archives\n\n## Why\n\nbuild artifacts pile up\n");
-        let view = lab_view(&lab);
-        assert!(view.readable);
-        assert_eq!(view.goal, "Core 6: the harness stops hoarding build artifacts and prunes stale archives");
-        assert!(view.info.contains(&format!("goal {}", view.goal)));
-
-        let heading = root.join("heading");
-        write_lab(&heading, &fixture_events());
-        write_task(&heading, "### Second level goal\n");
-        assert_eq!(lab_view(&heading).goal, "Second level goal");
-
-        let bare = root.join("bare");
-        write_lab(&bare, &fixture_events());
-        let view = lab_view(&bare);
-        assert!(view.readable);
-        assert_eq!(view.goal, "-");
-
-        let blocked = root.join("blocked");
-        write_lab(&blocked, &fixture_events());
-        fs::create_dir_all(blocked.join("control").join("task.md")).unwrap();
-        let view = lab_view(&blocked);
-        assert!(view.readable);
-        assert_eq!(view.goal, "-");
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn tui_shows_target_and_pending_keep() {
-        let root = temp_root();
-        let lab = root.join("alpha");
-        write_lab(&lab, &fixture_events());
-        fs::write(lab.join("spec.json"), spec_with_target(Some(5.0))).unwrap();
-        let view = lab_view(&lab);
-        assert_eq!(view.target, "5");
-        assert_eq!(view.pending_keep.as_deref(), Some("c1"));
-        assert!(view.info.contains(&"target 5".to_string()));
-        assert!(view.info.contains(&"pending keep c1".to_string()));
-
-        fs::write(lab.join("spec.json"), spec_with_target(None)).unwrap();
-        let view = lab_view(&lab);
-        assert_eq!(view.target, "-");
-        assert_eq!(view.pending_keep.as_deref(), Some("c1"));
-
-        let mut state: serde_json::Value = serde_json::from_str(STATE).unwrap();
-        state["candidates"]["c3"] = serde_json::json!({
-            "id": "c3", "generation": "g1", "commit": "33333333111122223333", "parent": "c2",
-            "revises": "c2", "status": "keep", "metrics": [
-                { "name": "latency_ms", "value": 6.0, "direction": "lower" }],
-            "gate": { "status": "pass", "failures": [] }, "baselineEpoch": 0, "seq": 3 });
-        state["frontier"] = serde_json::json!("c3");
-        fs::write(lab.join("state.json"), state.to_string()).unwrap();
-        let view = lab_view(&lab);
-        assert_eq!(view.pending_keep.as_deref(), Some("c3"));
-        assert!(view.info.contains(&"pending keep c3".to_string()));
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn tui_promote_selection_requires_a_pending_keep() {
-        let root = temp_root();
-        let subject = root.join("subject");
-        fs::create_dir_all(&subject).unwrap();
-        fs::write(subject.join("marker.txt"), "untouched").unwrap();
-
-        let no_keep = root.join("no-keep");
-        write_lab_files(&no_keep, &spec_with_target(None), STATE,
-            &measured_events("tune", "reject_metric"));
-        let error = promote_pending(&root, &subject, "no-keep").unwrap_err().to_string();
-        assert!(error.contains("no keep awaiting promotion"), "{error}");
-        assert_eq!(fs::read_dir(&subject).unwrap().count(), 1);
-
-        let pending = root.join("pending");
-        write_lab_files(&pending, &spec_with_target(None), STATE,
-            &measured_events("optimize", "keep"));
-        let error = promote_pending(&root, &subject, "pending").unwrap_err().to_string();
-        assert!(!error.contains("human approval"), "{error}");
-        assert!(!error.contains("no keep awaiting promotion"), "{error}");
-        assert_eq!(fs::read_to_string(subject.join("marker.txt")).unwrap(), "untouched");
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_readable_lab_is_summarized_from_its_files() {
-        let root = temp_root();
-        let lab = root.join("alpha");
-        write_lab(&lab, &fixture_events());
-        let view = lab_view(&lab);
-        assert_eq!(view.name, "alpha");
-        assert!(view.readable);
-        assert_eq!(view.state_word, "open");
-        assert_eq!(view.close_reason, "-");
-        assert_eq!(view.candidate_total, 2);
-        assert_eq!(view.frontier, "keep");
-        assert_eq!(view.spent_seconds, 12.5);
-        assert_eq!(view.info[1], "objective latency_ms (lower) baseline=10 frontier=8");
-        assert_eq!(view.info[2], "budget iterations 2/5 seconds 12.5/60");
-        assert_eq!(view.candidate_lines, vec![
-            "2 c2 reject_metric 22222221 9",
-            "1 c1 keep 11111112 8",
-        ]);
-        assert_eq!(view.event_lines.len(), 5);
-        assert_eq!(view.event_lines[0], "budget_spent 1.5s");
-        assert_eq!(view.event_lines[4], "proposal_refused worker was silent");
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_broken_lab_is_marked_unreadable() {
-        let root = temp_root();
-        let lab = root.join("broken");
-        fs::create_dir_all(&lab).unwrap();
-        fs::write(lab.join("state.json"), "not json").unwrap();
-        let view = lab_view(&lab);
-        assert!(!view.readable);
-        assert_eq!(view.state_word, "(unreadable)");
-        assert_eq!(view.info, vec!["(unreadable)"]);
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn labs_are_listed_sorted_and_files_are_skipped() {
-        let root = temp_root();
-        write_lab(&root.join("beta"), &fixture_events());
-        write_lab(&root.join("alpha"), &fixture_events());
-        fs::write(root.join("notes.txt"), "not a lab").unwrap();
-        let views = list_labs(&root);
+        let labs = root.join("labs");
+        write_lab(&labs.join("alpha"));
+        let dead = labs.join("dead");
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::write(dead.join("start-failed.json"),
+            r#"{"schemaVersion":1,"failedAt":"2026-12-22T00:00:00Z","reason":"timed out"}"#).unwrap();
+        std::fs::create_dir_all(labs.join("fresh")).unwrap();
+        let views = list_labs(&labs);
         let names: Vec<&str> = views.iter().map(|view| view.name.as_str()).collect();
-        assert_eq!(names, vec!["alpha", "beta"]);
-        assert!(views.iter().all(|view| view.readable));
-        fs::remove_dir_all(root).unwrap();
+        assert_eq!(names, vec!["alpha", "dead", "fresh"]);
+        let alpha = views.iter().find(|view| view.name == "alpha").unwrap();
+        assert_eq!(alpha.status, "open");
+        assert_eq!(alpha.generation, "g1");
+        assert_eq!(alpha.objective, "latency_ms lower");
+        assert_eq!(alpha.baseline, "10");
+        assert_eq!(alpha.frontier, "8");
+        assert_eq!(alpha.candidate_total, 1);
+        assert_eq!(alpha.tokens_in, 1000);
+        assert_eq!(alpha.tokens_out, 200);
+        assert_eq!(alpha.context, 5000);
+        assert!(alpha.event_lines.iter().any(|line| line == "proposal_refused worker was silent"));
+        let dead_view = views.iter().find(|view| view.name == "dead").unwrap();
+        assert_eq!(dead_view.status, "dead");
+        assert!(dead_view.info.iter().any(|line| line.contains("timed out")));
+        let fresh_view = views.iter().find(|view| view.name == "fresh").unwrap();
+        assert_eq!(fresh_view.status, "new");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn missing_labs_root_maps_to_a_runner_error() {
-        let error = missing_labs_root("here").to_string();
-        assert_eq!(error, "runner: here holds no .harness/labs to show");
+    fn key_selection_effects_and_request_input() {
+        let root = temp_root();
+        let labs = root.join("labs");
+        write_lab(&labs.join("alpha"));
+        write_lab(&labs.join("beta"));
+        let mut app = App::new(&labs, &root);
+        assert_eq!(app.selected(), Some(0));
+        assert_eq!(app.selected_lab().as_deref(), Some("alpha"));
+        assert_eq!(app.key(key(KeyCode::Down)), Effect::None);
+        assert_eq!(app.selected_lab().as_deref(), Some("beta"));
+        assert_eq!(app.key(key(KeyCode::Up)), Effect::None);
+        assert_eq!(app.key(key(KeyCode::Char('q'))), Effect::Quit);
+        assert_eq!(app.key(key(KeyCode::Char('Z'))), Effect::None);
+        assert_eq!(app.key(key(KeyCode::Char('p'))), Effect::Promote("alpha".into()));
+        assert_eq!(app.key(key(KeyCode::Char('c'))), Effect::Close("alpha".into()));
+        assert_eq!(app.key(key(KeyCode::Char('n'))), Effect::None);
+        for ch in ['f', 'i', 'x'] {
+            assert_eq!(app.key(key(KeyCode::Char(ch))), Effect::None);
+        }
+        assert_eq!(app.key(key(KeyCode::Enter)), Effect::Request("fix".into()));
+        assert_eq!(app.key(key(KeyCode::Char('n'))), Effect::None);
+        assert_eq!(app.key(key(KeyCode::Esc)), Effect::None);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn events_are_summarized_with_their_type_and_payload() {
+    fn render_shows_rows_detail_and_footer() {
+        let root = temp_root();
+        let labs = root.join("labs");
+        write_lab(&labs.join("alpha"));
+        std::fs::create_dir_all(labs.join("control")).unwrap();
+        std::fs::write(labs.join("control").join("task.md"), "# Goal line\n\nbody\n").unwrap();
+        let mut app = App::new(&labs, &root);
+        let mut terminal = Terminal::new(TestBackend::new(160, 40)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let area = buffer.area;
+        let mut text = String::new();
+        for y in 0..area.height {
+            for x in 0..area.width {
+                if let Some(cell) = buffer.cell((x, y)) {
+                    text.push_str(cell.symbol());
+                }
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("alpha"));
+        assert!(text.contains("c1"));
+        assert!(text.contains("Goal line"));
+        assert!(text.contains("latency_ms"));
+        let footer: String = text.lines().rev().take(2).collect::<Vec<_>>().join("\n");
+        for token in ["q", "r", "n", "p", "c"] {
+            assert!(footer.split(|c: char| !c.is_ascii_alphanumeric()).any(|part| part == token));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reload_picks_up_new_events_and_labs() {
+        let root = temp_root();
+        let labs = root.join("labs");
+        write_lab(&labs.join("alpha"));
+        let mut app = App::new(&labs, &root);
+        assert_eq!(list_labs(&labs).len(), 1);
+        let mut state = Lab::new(labs.join("alpha")).state().unwrap();
+        append(&labs.join("alpha"), &mut state, Some("g1"), EventBody::WorkerUsage(
+            harness_core::event::WorkerUsage { tokens_in: 400, tokens_out: 600, context: 9000 }));
+        std::fs::create_dir_all(labs.join("zeta")).unwrap();
+        app.reload();
+        assert_eq!(app.labs.len(), 2);
+        assert_eq!(app.labs[0].tokens_in, 1400);
+        assert_eq!(app.labs[0].tokens_out, 800);
+        assert_eq!(app.labs[0].context, 14000);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn perform_request_and_quit_are_noops() {
+        let root = temp_root();
+        assert!(perform(&Effect::None, &root, &root).is_ok());
+        assert!(perform(&Effect::Quit, &root, &root).is_ok());
+        assert!(perform(&Effect::Request("x".into()), &root, &root).is_ok());
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn event_lines_are_summarized() {
         fn event(body: EventBody) -> Event {
             Event { schema_version: 1, event_id: "e".into(), at: "2026-12-01T00:00:00Z".into(),
                 generation: Some("g1".into()), body }
