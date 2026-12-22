@@ -1,8 +1,8 @@
+use crate::lab::Lab;
+use crate::spec::Spec;
 use std::io::Stdout;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use crate::lab::Lab;
-use crate::spec::Spec;
 use crossterm::event::{Event as TermEvent, KeyCode, KeyEvent, KeyEventKind};
 use crossterm::terminal::{EnterAlternateScreen, LeaveAlternateScreen};
 use harness_core::event::{Event, EventBody};
