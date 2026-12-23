@@ -10,7 +10,8 @@ use crate::spec::Network;
 const BASE_ENV: &[&str] = &[
     "PATH", "PATHEXT", "SystemRoot", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "COMSPEC", "USERPROFILE", "HOMEDRIVE",
     "HOMEPATH", "APPDATA", "LOCALAPPDATA",
-    "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", ];
+    "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432",
+    "PODMAN_CONNECTIONS_CONF", "PODMAN_DESKTOP_HOME_DIR"];
 pub struct RawRun {
     pub exit_code: Option<i32>,     pub timed_out: bool,     pub stdout: Vec<u8>,     pub stderr: Vec<u8>,
     pub duration_ms: u64, }
