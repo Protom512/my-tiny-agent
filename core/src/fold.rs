@@ -100,9 +100,9 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
         EventBody::ProposalRefused(payload) => { let generation = open_generation_mut(state, event)?;
             generation.refusals += 1;
             generation.last_refusal = Some(payload.reason.clone()); }
-        EventBody::RetroFailed(payload) => { if let Some(id) = event.generation.as_deref() {
-            if let Some(generation) = state.generations.get_mut(id) {
-                generation.retro_failed = Some(payload.reason.clone()); } } }
+        EventBody::RetroFailed(payload) => { if let Some(id) = event.generation.as_deref()
+            && let Some(generation) = state.generations.get_mut(id) {
+                generation.retro_failed = Some(payload.reason.clone()); } }
         EventBody::WorkerUsage(_) => {}
         EventBody::PromoteBlocked(_) => {}
         EventBody::ReviewNotes(payload) => { open_generation(state, event)?;
