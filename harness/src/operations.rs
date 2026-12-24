@@ -2034,6 +2034,80 @@ mod tests {
     }
 
     #[test]
+    fn inspect_interp_handles_every_schema_outcome_and_removes_the_file() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let missing = inspect_interpretation(&root);
+        assert_eq!((missing.status.as_str(), missing.notes.len(), missing.disclosure.is_none()), ("missing", 0, true));
+
+        let path = root.join("interpretation.json");
+        fs::write(&path, r#"{"schemaVersion":1}"#).unwrap();
+        let minimal = inspect_interpretation(&root);
+        assert_eq!(minimal.status, "present");
+        assert!(minimal.notes.is_empty(), "{:?}", minimal.notes);
+        assert!(minimal.disclosure.is_some());
+        assert!(!path.exists());
+
+        fs::write(&path, "{broken").unwrap();
+        let broken = inspect_interpretation(&root);
+        assert_eq!(broken.status, "invalid-schema");
+        assert!(!broken.notes.is_empty());
+        assert!(broken.disclosure.is_none());
+        assert!(!path.exists());
+
+        let malformed = serde_json::json!({
+            "schemaVersion": 1,
+            "assumptions": [{"claim": "a\nb\nc\nd", "blast": []}],
+            "decisions": [{
+                "decision": "d",
+                "provenance": "guessed",
+                "alternatives": "x",
+                "whyNot": "y"
+            }],
+            "unresolved": [{"item": "u"}],
+            "objections": [{"claim": "c", "counterexample": "e"}]
+        });
+        fs::write(&path, serde_json::to_vec(&malformed).unwrap()).unwrap();
+        let invalid = inspect_interpretation(&root);
+        assert_eq!(invalid.status, "invalid-schema");
+        assert!(invalid.notes.iter().any(|note| note.contains("assumptions[0]")), "{:?}", invalid.notes);
+        assert!(invalid.notes.iter().any(|note| note.contains("provenance")), "{:?}", invalid.notes);
+        assert_eq!(invalid.disclosure, Some(malformed));
+        assert!(!path.exists());
+
+        fs::write(&path, r#"{"schemaVersion":1,"assumptions":[],"decisions":[],"unresolved":[],"objections":[]}"#).unwrap();
+        let empty = inspect_interpretation(&root);
+        assert_eq!(empty.status, "present");
+        assert!(empty.notes.is_empty());
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn inspect_interp_downgrades_human_confirmed_without_ref() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("interpretation.json");
+        let raw = serde_json::json!({
+            "schemaVersion": 1,
+            "decisions": [{
+                "decision": "d",
+                "provenance": "human-confirmed",
+                "ref": "  ",
+                "alternatives": [],
+                "whyNot": "n"
+            }]
+        });
+        fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let result = inspect_interpretation(&root);
+        assert_eq!(result.status, "present");
+        assert!(result.notes.iter().any(|note| note.contains("ai-inferred")), "{:?}", result.notes);
+        assert_eq!(result.disclosure, Some(raw));
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn propose_refuses_when_the_worker_only_wrote_interp() {
         let root = temp_dir();
         let subject = root.join("subject");

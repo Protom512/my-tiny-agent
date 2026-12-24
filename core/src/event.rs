@@ -79,6 +79,8 @@ impl CandidateProposed {
     pub fn carry_interpretation(self, interpretation: Option<Interpretation>) -> Self {
         if let Some(interpretation) = interpretation {
             remember_interpretation(&self, interpretation);
+        } else if let Ok(mut registry) = interpretation_registry().lock() {
+            registry.remove(&candidate_key(&self));
         }
         self
     }
@@ -172,3 +174,34 @@ impl Event { pub fn new(body: EventBody) -> Result<Self> { Self::with_generation
     pub fn with_generation(generation: Option<String>, body: EventBody) -> Result<Self> { Ok(Self {
             schema_version: EVENT_SCHEMA_VERSION,             event_id: Uuid::new_v4().to_string(),
             at: OffsetDateTime::now_utc().format(&Rfc3339)?,             generation,             body, }) } }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn interpretation_round_trips_and_is_pub() {
+        let interpretation = Interpretation {
+            status: "present".into(),
+            notes: vec!["note".into()],
+            disclosure: Some(serde_json::json!({"schemaVersion": 1})),
+        };
+        let candidate = CandidateProposed {
+            id: "cand-interp".into(),
+            commit: "abc".into(),
+            parent: None,
+            revises: None,
+        }.carry_interpretation(Some(interpretation.clone()));
+        let text = serde_json::to_string(&candidate).unwrap();
+        assert!(text.contains("\"interpretation\""));
+        let restored: CandidateProposed = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.interpretation.as_ref(), Some(&interpretation));
+    }
+    #[test]
+    fn candidate_proposed_without_interpretation_stays_backward_compatible() {
+        let old = r#"{"id":"cand-old","commit":"abc","parent":null,"revises":null}"#;
+        let candidate: CandidateProposed = serde_json::from_str(old).unwrap();
+        assert!(candidate.interpretation.is_none());
+        let text = serde_json::to_string(&candidate).unwrap();
+        assert!(!text.contains("interpretation"));
+        assert!(text.contains("\"id\":\"cand-old\""));
+    }
+}
