@@ -813,6 +813,7 @@ fn refusal(run: &crate::worker::WorkerRun, timeout_sec: u64, work: &Path, base: 
     if git::head(work)?.as_str() != base { return Ok(Some("worker moved HEAD".into())); }
     if git::snapshot_repo(work)? != *snapshot { return Ok(Some("worker edited the repository's configuration".into()));
     }
+    if !run.timed_out { let _ = std::fs::remove_file(work.join("final-report.json")); }
     let changes = git::changes(work)?;
     if changes.is_empty() { return Ok(Some("worker left no changes".into())); }
     let outside = crate::worker::out_of_scope(&changes, universe);
@@ -1298,6 +1299,10 @@ mod tests {
         "if \"%PROPOSER_MODE%\" == \"empty-report\" (\r\n",
         "  echo {\"schemaVersion\":1} > final-report.json\r\n",
         "  ping -n 30 127.0.0.1 >nul\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"report-ok\" (\r\n",
+        "  echo {\"schemaVersion\":1,\"spent\":\"probe spent\",\"unfinished\":\"probe unfinished\"} > final-report.json\r\n",
+        "  copy /Y improved.json result.json >nul\r\n",
         ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"slow\" (\r\n",
         "  ping -n 3 127.0.0.1 >nul\r\n",
@@ -3461,6 +3466,25 @@ mod tests {
         assert_eq!(git::head(&lab.work()).unwrap(), base);
         assert!(git::is_clean(&lab.work()).unwrap());
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn propose_swallows_a_leftover_final_report() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "report-ok", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+        let proposal = propose(&spec_path, &lab, None).unwrap();
+        let lab = Lab::new(&lab);
+        assert!(!lab.work().join("final-report.json").exists());
+        let listed = git::run(&lab.work(), &["show", "--name-only", "--format=", &proposal.commit]).unwrap();
+        assert!(!listed.lines().any(|line| line.trim() == "final-report.json"), "{listed}");
+        let stored = git::run(&lab.work(), &["cat-file", "-e", &format!("{}:final-report.json", proposal.commit)]);
+        assert!(stored.is_err(), "{stored:?}");
         fs::remove_dir_all(root).unwrap();
     }
 }
