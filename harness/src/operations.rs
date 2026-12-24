@@ -2595,20 +2595,6 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
-    fn write_target_spec(path: &Path, base: &str, mode: &str, max_iterations: u32, target: f64) {
-        let mut spec = spec_json(base, max_iterations);
-        spec["objective"]["target"] = target.into();
-        spec["proposer"] = serde_json::json!({
-            "command": ["cmd", "/D", "/Q", "/C", "stub.cmd"],
-            "timeoutSec": 30u64,
-            "env": {
-                "PROPOSER_MODE": mode,
-                "PROPOSER_PROMPT_COPY": path.with_file_name("prompt-copy.txt").display().to_string(),
-            }
-        });
-        write_spec_json(path, spec);
-    }
-
     #[test]
     fn init_refuses_a_baseline_that_meets_the_target() {
         let root = temp_dir();
@@ -3414,7 +3400,7 @@ mod tests {
         let root = temp_dir();
         let subject = root.join("subject");
         let lab = root.join("lab");
-        let base = subject_repo(&subject);
+        subject_repo(&subject);
         fs::write(subject.join("final-report.json"), "{\"schemaVersion\":1}").unwrap();
         git::run(&subject, &["add", "final-report.json"]).unwrap();
         git::run(&subject, &["commit", "--quiet", "-m", "track the report"]).unwrap();

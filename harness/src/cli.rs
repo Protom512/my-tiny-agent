@@ -389,6 +389,52 @@ mod tests {
     }
 
     #[test]
+    fn correct_reads_request_and_grounds_from_files() {
+        let root = std::env::temp_dir().join(format!("harness-cli-correct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("spec.json"), "{}").unwrap();
+
+        let missing_grounds = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            root.join("request.txt").to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(missing_grounds.to_string().contains("--grounds"), "{missing_grounds}");
+
+        let unreadable_request = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            root.join("request.txt").to_str().unwrap(),
+            "--grounds",
+            root.join("grounds.txt").to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(
+            unreadable_request.to_string().contains("cannot read --request file"),
+            "{unreadable_request}"
+        );
+
+        std::fs::write(root.join("request.txt"), "raise the reps").unwrap();
+        let unreadable_grounds = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            root.join("request.txt").to_str().unwrap(),
+            "--grounds",
+            root.join("grounds.txt").to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(
+            unreadable_grounds.to_string().contains("cannot read --grounds file"),
+            "{unreadable_grounds}"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
     fn prune_rejects_bad_options() {
         for argv in [
             vec!["--older-than", "x"],
