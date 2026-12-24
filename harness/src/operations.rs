@@ -1182,7 +1182,7 @@ pub fn correct(     spec_path: &Path,     lab_root: &Path,     request: &str,   
     let generation = format!("gen-{}", Uuid::new_v4().simple());
     let budget = harness_core::state::Budget {
         max_iterations: spec.generation.budget.max_iterations.saturating_sub(state.candidates.len() as u32),
-        max_seconds: spec.generation.budget.max_seconds.saturating_sub(used_seconds.floor() as u64),
+        max_seconds: spec.generation.budget.max_seconds.saturating_sub(used_seconds.ceil() as u64),
         max_tokens: spec.generation.budget.max_tokens.saturating_sub(used_tokens),
         revision_cap: spec.generation.budget.revision_cap,     };
     lab.append(     &mut state,     Event::with_generation(     Some(generation.clone()),
