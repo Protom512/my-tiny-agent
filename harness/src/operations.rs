@@ -1288,6 +1288,10 @@ mod tests {
         "  echo {\"schemaVersion\":1,\"spent\":\"probe spent\",\"unfinished\":\"probe unfinished\"} > final-report.json\r\n",
         "  ping -n 30 127.0.0.1 >nul\r\n",
         ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"bad-report\" (\r\n",
+        "  echo {broken > final-report.json\r\n",
+        "  ping -n 30 127.0.0.1 >nul\r\n",
+        ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"slow\" (\r\n",
         "  ping -n 3 127.0.0.1 >nul\r\n",
         "  copy /Y improved.json result.json >nul\r\n",
@@ -3397,6 +3401,32 @@ mod tests {
         assert_eq!(git::head(&lab.work()).unwrap(), base);
         assert!(git::is_clean(&lab.work()).unwrap());
         assert!(!lab.work().join("final-report.json").exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_broken_final_report_keeps_the_plain_timeout_refusal() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "bad-report", 1);
+        init(&spec_path, &lab, &subject, None).unwrap();
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert!(error.contains("worker timed out after 1s"), "{error}");
+        assert!(!error.contains("final report"), "{error}");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        let generation = state.generations.values().next().unwrap();
+        assert_eq!(generation.refusals, 1);
+        let refusal = generation.last_refusal.clone().unwrap();
+        assert!(refusal.contains("worker timed out after 1s"), "{refusal}");
+        assert!(!refusal.contains("final report"), "{refusal}");
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+        assert!(git::is_clean(&lab.work()).unwrap());
 
         fs::remove_dir_all(root).unwrap();
     }
