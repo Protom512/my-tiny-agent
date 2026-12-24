@@ -790,7 +790,14 @@ fn clean_up_after_worker(work: &Path, parent: &str, snapshot: &git::RepoSnapshot
     if let Err(error) = git::restore_repo(work, snapshot) { log::warn!("harness: {error}"); }
     if let Err(error) = git::discard_changes(work, parent) { log::warn!("harness: {error}"); } }
 fn refusal(run: &crate::worker::WorkerRun, timeout_sec: u64, work: &Path, base: &str, snapshot: &git::RepoSnapshot, universe: &[String]) -> Result<Option<String>> {
-    if run.timed_out { return Ok(Some(format!("worker timed out after {timeout_sec}s"))); }
+    if run.timed_out {
+        let mut reason = format!("worker timed out after {timeout_sec}s");
+        if let Some(report) = final_report(work) {
+            reason.push_str("; final report: spent ");
+            reason.push_str(report.spent.trim());
+            reason.push_str(" / unfinished ");
+            reason.push_str(report.unfinished.trim()); }
+        return Ok(Some(reason)); }
     if let Some(seconds) = run.silent { return Ok(Some(format!("worker was silent for {seconds}s"))); }
     if run.exit_code != Some(0) { let code = run.exit_code.map_or("unknown".to_string(), |code| code.to_string());
         let last_words = String::from_utf8_lossy(&run.stderr)
@@ -807,6 +814,11 @@ fn refusal(run: &crate::worker::WorkerRun, timeout_sec: u64, work: &Path, base: 
     if changes.is_empty() { return Ok(Some("worker left no changes".into())); }
     let outside = crate::worker::out_of_scope(&changes, universe);
     Ok((!outside.is_empty()).then(|| format!("worker edited out of scope: {}", outside.join(", ")))) }
+#[derive(serde::Deserialize)]
+struct FinalReport { #[serde(default)] spent: String,     #[serde(default)] unfinished: String, }
+fn final_report(work: &Path) -> Option<FinalReport> {
+    let bytes = std::fs::read(work.join("final-report.json")).ok()?;
+    serde_json::from_slice(&bytes).ok() }
 struct Link { parent: Option<String>,     revises: Option<String>,     base: String, }
 pub(crate) fn awaiting_revision<'a>(state: &'a State, generation: &str) -> Vec<&'a Candidate> {
     state .candidates_of(generation) .into_iter() .filter(|candidate| { candidate.status == CandidateStatus::Revise
@@ -871,7 +883,7 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
     let measured_seconds = measured_at.elapsed().as_secs_f64();
     let judgment = Judgment { reps: spec.objective.reps,         min_effect: spec.objective.min_effect,
         max_relative_spread: spec.objective.max_relative_spread, target: spec.objective.target };
-    let (verdict, reason, failed_checks, objective) = match outcome { Outcome::Measured(measured) => {
+    let (verdict, reason, _failed_checks, objective) = match outcome { Outcome::Measured(measured) => {
             let value = objective_value(&measured.result.metrics, &spec.objective.metric)?;
             let verdict = judge::decide(                 baseline,                 value,
                 spec.objective.direction,                 &measured.result.gate,                 judgment,             );
@@ -1117,6 +1129,80 @@ fn require_clean_work(lab: &Lab) -> Result<()> { if !git::is_clean(&lab.work())?
 fn verify_commit(repo: &Path, commit: &str) -> Result<()> {
     git::run(repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")])?;
     Ok(()) }
+#[derive(Debug)]
+pub struct Corrected { pub generation: String,     pub base: String,     pub keep: Option<String>, }
+pub fn correct(     spec_path: &Path,     lab_root: &Path,     request: &str,     grounds: &str,
+) -> Result<Corrected> {
+    let (mut spec, _) = Spec::load(spec_path)?;
+    let lab = Lab::new(lab_root);
+    let mut state = lab.state()?;
+    let previous = state.current_generation.clone().ok_or_else(|| {
+        Error::Runner(format!("{} is closed; correct needs an open generation", lab_root.display()))     })?;
+    let keep = state.frontier.as_deref().and_then(|id| state.candidates.get(id))
+        .filter(|candidate| candidate.generation == previous && candidate.status == CandidateStatus::Keep)
+        .cloned();
+    close(&lab, &mut state, &previous, CloseReason::Human)?;
+    lab.append(&mut state, Event::new(EventBody::InstructionCorrected(
+        harness_core::event::InstructionCorrected {
+            grounds: grounds.to_string(),             request: request.to_string(),
+        },
+    ))?)?;
+    let record = harness_core::log::load(&lab.events())?;
+    let corrections = record.iter()
+        .filter(|event| matches!(event.body, EventBody::InstructionCorrected(_)))
+        .count();
+    let used_tokens: u64 = record.iter()
+        .filter_map(|event| match &event.body {
+            EventBody::WorkerUsage(usage) => Some(usage.tokens_in.saturating_add(usage.tokens_out)),
+            _ => None,         })
+        .sum();
+    let used_seconds: f64 = state.generations.values().map(|generation| generation.spent_seconds).sum();
+    let code = lab.archive(&previous).join("code");
+    let (base, keep_id) = match &keep {
+        Some(keep) => {
+            if !code.exists() {
+                return Err(Error::Runner(format!("{} holds no code to continue from", code.display()))); }
+            git::clone_at(&code, &lab.work(), &keep.commit)?;
+            (keep.commit.clone(), Some(keep.id.clone())) }
+        None => {
+            let subject = lab.root().join("subject");
+            let subject = std::fs::read_to_string(&subject)?.trim().to_string();
+            let subject = PathBuf::from(subject);
+            verify_commit(&subject, &spec.generation.base_commit)?;
+            git::clone_at(&subject, &lab.work(), &spec.generation.base_commit)?;
+            (spec.generation.base_commit.clone(), None) }     };
+    record_correction(&lab, corrections, request, grounds)?;
+    let contract = std::fs::read(lab.root().join("task.md"))?;
+    spec.acceptance = Some(crate::spec::AcceptanceSpec {     frozen_hash: hash::hash_parts(&[
+        ("contract", &contract),
+        ("correction", corrections.to_string().as_bytes()),
+    ]),     });
+    std::fs::write(lab.spec(), serde_json::to_vec_pretty(&spec)?)?;
+    let (spec, spec_hash) = Spec::load(&lab.spec())?;
+    let generation = format!("gen-{}", Uuid::new_v4().simple());
+    let budget = harness_core::state::Budget {
+        max_iterations: spec.generation.budget.max_iterations.saturating_sub(state.candidates.len() as u32),
+        max_seconds: spec.generation.budget.max_seconds.saturating_sub(used_seconds.floor() as u64),
+        max_tokens: spec.generation.budget.max_tokens.saturating_sub(used_tokens),
+        revision_cap: spec.generation.budget.revision_cap,     };
+    lab.append(     &mut state,     Event::with_generation(     Some(generation.clone()),
+        EventBody::GenerationOpened(GenerationOpened {
+            id: generation.clone(),                 class: spec.generation.class, spec_hash,
+            oracle_hash: hash::hash_parts(&[("oracle", &serde_json::to_vec(&spec.oracle)?)]),
+            gate_hash: hash::hash_parts(&[("gate", &serde_json::to_vec(&spec.gate)?)]),
+            base_commit: base.clone(),
+            budget,                 scope: spec.generation.scope.clone(),
+        }),     )?, )?;
+    narrate(match &keep_id {     Some(keep) => format!("generation {} corrected from the keep {}", generation, keep),
+        None => format!("generation {} corrected from the base commit {}", generation, base),     });
+    Ok(Corrected { generation, base, keep: keep_id }) }
+fn record_correction(lab: &Lab, corrections: usize, request: &str, grounds: &str) -> Result<()> {
+    use std::io::Write;
+    let path = lab.root().join("task.md");
+    let at = OffsetDateTime::now_utc().format(&Rfc3339)?;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    write!(file, "\n## correct #{corrections} at {at}\n\n### request\n{request}\n\n### grounds\n{grounds}\n")?;
+    Ok(()) }
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,6 +1284,10 @@ mod tests {
         "if \"%PROPOSER_MODE%\" == \"fail\" exit /b 3\r\n",
         "if \"%PROPOSER_MODE%\" == \"none\" exit /b 0\r\n",
         "if \"%PROPOSER_MODE%\" == \"sleep\" ping -n 30 127.0.0.1 >nul\r\n",
+        "if \"%PROPOSER_MODE%\" == \"final-report\" (\r\n",
+        "  echo {\"schemaVersion\":1,\"spent\":\"probe spent\",\"unfinished\":\"probe unfinished\"} > final-report.json\r\n",
+        "  ping -n 30 127.0.0.1 >nul\r\n",
+        ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"slow\" (\r\n",
         "  ping -n 3 127.0.0.1 >nul\r\n",
         "  copy /Y improved.json result.json >nul\r\n",
@@ -3097,6 +3187,217 @@ mod tests {
         let state = lab.state().unwrap();
         assert_eq!(state.candidates.len(), 4);
         assert!(state.candidates.values().all(|record| record.review_notes.is_none()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn correction_files(root: &Path) -> (String, String) {
+        let request = root.join("correct-request.txt");
+        let grounds = root.join("correct-grounds.txt");
+        fs::write(&request, "raise the reps\n").unwrap();
+        fs::write(&grounds, "reps 5 was too noisy\n").unwrap();
+        (
+            fs::read_to_string(&request).unwrap(),
+            fs::read_to_string(&grounds).unwrap(),
+        )
+    }
+
+    #[test]
+    fn correct_rebranches_from_the_frontier_keep_and_carries_the_budget() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab_path = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        init(&spec_path, &lab_path, &subject, None).unwrap();
+        let lab = Lab::new(&lab_path);
+        let task = lab.root().join("task.md");
+        fs::write(&task, "original contract\nline two\n").unwrap();
+        let mut state = lab.state().unwrap();
+        let first = state.current_generation.clone().unwrap();
+        lab.append(
+            &mut state,
+            Event::with_generation(
+                Some(first.clone()),
+                EventBody::BudgetSpent(BudgetSpent { seconds: 10.0 }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let proposal = propose(&spec_path, &lab_path, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        let (request, grounds) = correction_files(&root);
+        let corrected = correct(&spec_path, &lab_path, &request, &grounds).unwrap();
+
+        let state = lab.state().unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some(corrected.generation.as_str()));
+        assert_eq!(state.generations.len(), 2);
+        let previous = &state.generations[&first];
+        assert_eq!(previous.status, GenerationStatus::Closed);
+        assert_eq!(previous.close_reason, Some(CloseReason::Human));
+        let opened = &state.generations[corrected.generation.as_str()];
+        assert_ne!(opened.spec_hash, previous.spec_hash);
+        assert_eq!(opened.base_commit, proposal.commit);
+        assert_eq!(state.frontier, None);
+        assert_eq!(corrected.keep.as_deref(), Some(proposal.candidate.as_str()));
+        assert_eq!(git::head(&lab.work()).unwrap(), proposal.commit);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        assert_eq!(opened.budget.max_iterations, 9);
+        assert_eq!(opened.budget.revision_cap, 2);
+        assert_eq!(opened.budget.max_tokens, 1000);
+        assert!(opened.budget.max_seconds < 60, "{}", opened.budget.max_seconds);
+
+        let (spec, spec_hash) = Spec::load(&lab.spec()).unwrap();
+        assert_eq!(spec_hash, opened.spec_hash);
+        assert!(spec.acceptance.is_some());
+        assert_eq!(
+            hash::hash_parts(&[("gate", &serde_json::to_vec(&spec.gate).unwrap())]),
+            opened.gate_hash
+        );
+        assert_eq!(
+            hash::hash_parts(&[("oracle", &serde_json::to_vec(&spec.oracle).unwrap())]),
+            opened.oracle_hash
+        );
+
+        let events = harness_core::log::load(&lab.events()).unwrap();
+        let recorded = events
+            .iter()
+            .filter_map(|event| match &event.body {
+                EventBody::InstructionCorrected(payload) => Some((event.generation.is_none(), payload)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].0);
+        assert_eq!(recorded[0].1.request, "raise the reps\n");
+        assert_eq!(recorded[0].1.grounds, "reps 5 was too noisy\n");
+
+        let contract = fs::read_to_string(&task).unwrap();
+        assert!(contract.starts_with("original contract\nline two\n"), "{contract}");
+        assert!(contract.contains("## correct #1"), "{contract}");
+        assert!(contract.contains("raise the reps"), "{contract}");
+        assert!(contract.contains("reps 5 was too noisy"), "{contract}");
+
+        let again = correct(&spec_path, &lab_path, "again", "why not").unwrap();
+        let state = lab.state().unwrap();
+        let third = &state.generations[again.generation.as_str()];
+        assert_ne!(third.spec_hash, opened.spec_hash);
+        assert_ne!(third.spec_hash, previous.spec_hash);
+        assert_eq!(third.base_commit, base);
+        assert_eq!(again.keep, None);
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn correct_without_a_keep_restarts_from_the_base_commit() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        init(&spec_path, &lab, &subject, None).unwrap();
+
+        let corrected = correct(&spec_path, &lab, "redo it", "the draft was wrong").unwrap();
+        assert_eq!(corrected.keep, None);
+        assert_eq!(corrected.base, base);
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        assert_eq!(state.generations.len(), 2);
+        let opened = &state.generations[corrected.generation.as_str()];
+        assert_eq!(opened.base_commit, base);
+        assert_eq!(opened.budget.max_iterations, 10);
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn correct_refuses_a_closed_lab() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        init(&spec_path, &lab, &subject, None).unwrap();
+        close_generation(&lab).unwrap();
+
+        let error = correct(&spec_path, &lab, "late request", "late grounds").unwrap_err().to_string();
+        assert!(error.contains("closed"), "{error}");
+        let state = Lab::new(&lab).state().unwrap();
+        assert_eq!(state.generations.len(), 1);
+        assert!(state.current_generation.is_none());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn propose_and_revise_run_after_a_correction() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "broken-then-fixed", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+
+        let refused = propose(&spec_path, &lab, None).unwrap();
+        assert_eq!(refused.verdict, Verdict::Revise);
+        let work = Lab::new(&lab).work();
+        fs::remove_file(work.join("broken")).unwrap();
+        let revised_commit = git::commit_all(&work, "halve ms").unwrap().unwrap();
+        let revised = revise(&spec_path, &lab, Some(&revised_commit), None).unwrap();
+        assert_eq!(revised.verdict, Verdict::Keep);
+        let corrected = correct(&spec_path, &lab, "restart", "the gate was unstable").unwrap();
+        assert_eq!(corrected.keep.as_deref(), Some(revised.candidate.as_str()));
+
+        let after = propose(&spec_path, &lab, None).unwrap();
+        assert_eq!(after.verdict, Verdict::Revise);
+        let work = Lab::new(&lab).work();
+        fs::remove_file(work.join("broken")).unwrap();
+        let fixed_commit = git::commit_all(&work, "halve ms again").unwrap().unwrap();
+        let fixed = revise(&spec_path, &lab, Some(&fixed_commit), None).unwrap();
+        assert_eq!(fixed.verdict, Verdict::Keep);
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        let second = state.candidates_of(&corrected.generation);
+        assert_eq!(second.len(), 2);
+        assert_eq!(second[0].id, after.candidate);
+        assert_eq!(second[1].revises.as_deref(), Some(after.candidate.as_str()));
+        assert_eq!(second[1].parent.as_deref(), Some(after.candidate.as_str()));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_timeout_records_the_worker_final_report() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "final-report", 1);
+        init(&spec_path, &lab, &subject, None).unwrap();
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert!(error.contains("worker timed out after 1s"), "{error}");
+        assert!(error.contains("probe spent"), "{error}");
+        assert!(error.contains("probe unfinished"), "{error}");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        let generation = state.generations.values().next().unwrap();
+        assert_eq!(generation.refusals, 1);
+        let refusal = generation.last_refusal.clone().unwrap();
+        assert!(refusal.contains("probe spent"), "{refusal}");
+        assert!(refusal.contains("probe unfinished"), "{refusal}");
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+        assert!(git::is_clean(&lab.work()).unwrap());
+        assert!(!lab.work().join("final-report.json").exists());
+
         fs::remove_dir_all(root).unwrap();
     }
 }

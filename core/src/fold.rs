@@ -108,7 +108,8 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
         EventBody::ReviewNotes(payload) => { open_generation(state, event)?;
             let generation_id = event.generation.clone().expect("checked");
             let candidate = candidate_mut(state, &payload.id, &generation_id)?;
-            candidate.review_notes = Some(payload.reason.clone()); } }
+            candidate.review_notes = Some(payload.reason.clone()); }
+        EventBody::InstructionCorrected(_) => {} }
     Ok(()) }
 fn open_generation<'a>(state: &'a State, event: &Event) -> crate::Result<&'a Generation> { let id =
         event.generation.as_deref().ok_or_else(|| crate::Error::State("event has no generation".into()))?;
@@ -479,5 +480,20 @@ mod tests {
             .unwrap(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn folds_older_logs_without_the_correction_event() {
+        let raw = concat!(
+            r#"{"schemaVersion":1,"eventId":"e1","at":"2024-05-01T00:00:00Z","generation":"g1","type":"generation_opened","payload":{"id":"g1","class":"tune","specHash":"s","oracleHash":"o","gateHash":"g","baseCommit":"abc","budget":{"maxIterations":10,"maxSeconds":60,"maxTokens":1000,"revisionCap":2},"scope":{"universe":["result.json"],"current":["result.json"]}}}"#,
+            '\n'
+        );
+        let dir = std::env::temp_dir().join(format!("harness-fold-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        std::fs::write(&path, raw).unwrap();
+        let state = crate::log::load_state(&path).unwrap();
+        assert_eq!(state.current_generation.as_deref().map(str::to_string), Some("g1".into()));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

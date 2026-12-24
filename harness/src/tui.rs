@@ -581,6 +581,7 @@ fn event_line(event: &Event) -> String {
         EventBody::RetroFailed(payload) => format!("retro_failed {}", payload.reason),
         EventBody::WorkerUsage(payload) => format!("worker_usage in {} out {} context {}",
             payload.tokens_in, payload.tokens_out, payload.context),
+        EventBody::InstructionCorrected(payload) => format!("instruction_corrected {}", payload.request),
     }
 }
 

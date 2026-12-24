@@ -37,7 +37,7 @@ commands a person needs:
         delete the archives of closed generations older than DAYS (default 14) under
         <labs_parent>/.harness/labs; --dry-run only reports what it would delete
 Every lab command takes the lab as its first argument and reads the spec from the lab:
-init, baseline, evaluate, propose, revise, promote, close, measure.
+init, baseline, evaluate, propose, revise, promote, close, correct, measure.
 Hidden commands kept for scripts: sandbox <setup|teardown|status|exec>.
 A lab holds its spec, its events, and its work. Development follows one generation:
 start opens it, run proposes candidates into it, close archives it.";
@@ -203,6 +203,27 @@ pub fn close_command(args: &[String]) -> HResult<ExitCode> { let (_parsed, lab) 
     let closed = operations::close_generation(Path::new(&lab))?;
     report::write_state(Path::new(&lab))?;
     print_json(&serde_json::json!({ "generation": closed.generation, "reason": closed.reason, "archive": closed.archive,
+    }))?;
+    Ok(ExitCode::SUCCESS) }
+pub fn correct_command(args: &[String]) -> HResult<ExitCode> {
+    let (parsed, lab) = lab!(args, "correct", &["--request", "--grounds"], &[]);
+    let lab = match one_positional(&parsed, &lab, "correct") { Ok(lab) => lab, Err(code) => return Ok(code) };
+    lab_of(&lab)?;
+    let request_path = parsed.value("--request")
+        .ok_or_else(|| Error::Runner("harness correct needs --request <file>".into()))?;
+    let grounds_path = parsed.value("--grounds")
+        .ok_or_else(|| Error::Runner("harness correct needs --grounds <file>".into()))?;
+    let request = std::fs::read_to_string(request_path).map_err(|error| {
+        Error::Runner(format!("cannot read --request file {request_path}: {error}"))     })?;
+    let grounds = std::fs::read_to_string(grounds_path).map_err(|error| {
+        Error::Runner(format!("cannot read --grounds file {grounds_path}: {error}"))     })?;
+    let corrected = operations::correct(&spec_of(&lab), Path::new(&lab), &request, &grounds)?;
+    report::write_state(Path::new(&lab))?;
+    operations::flush_narration();
+    print_json(&serde_json::json!({
+        "generation": corrected.generation,
+        "base": corrected.base,
+        "keep": corrected.keep,
     }))?;
     Ok(ExitCode::SUCCESS) }
 pub fn retro_command(args: &[String]) -> HResult<ExitCode> {
