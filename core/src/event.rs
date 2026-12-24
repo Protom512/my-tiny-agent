@@ -1,5 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Deref;
+use std::sync::{Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
+use serde::ser::SerializeStruct;
 use time::{format_description::well_known::Rfc3339, OffsetDateTime};
 use uuid::Uuid;
 use crate::result::{GateResult, Metric};
@@ -32,13 +35,109 @@ pub struct GenerationClosed { pub reason: CloseReason, }
 #[serde(rename_all = "camelCase")]
 pub struct BaselineMeasured { pub epoch: u32,     pub reps: u32,     pub metrics: Vec<Metric>,
     pub mad: BTreeMap<String, f64>,     pub model_state: ModelState, }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone)]
 pub struct CandidateProposed { pub id: String,     pub commit: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revises: Option<String>, }
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Interpretation {
+    pub status: String,
+    pub notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosure: Option<serde_json::Value>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DisclosureEnvelope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpretation: Option<Interpretation>,
+}
+static EMPTY_ENVELOPE: DisclosureEnvelope = DisclosureEnvelope { interpretation: None };
+static INTERPRETATIONS: OnceLock<Mutex<HashMap<String, &'static DisclosureEnvelope>>> = OnceLock::new();
+fn interpretation_registry() -> &'static Mutex<HashMap<String, &'static DisclosureEnvelope>> {
+    INTERPRETATIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+fn candidate_key(candidate: &CandidateProposed) -> String {
+    format!(
+        "{}\u{0}{}\u{0}{}\u{0}{}",
+        candidate.id,
+        candidate.commit,
+        candidate.parent.as_deref().unwrap_or(""),
+        candidate.revises.as_deref().unwrap_or("")
+    )
+}
+fn remember_interpretation(candidate: &CandidateProposed, interpretation: Interpretation) {
+    let leaked = Box::leak(Box::new(DisclosureEnvelope { interpretation: Some(interpretation) }));
+    if let Ok(mut registry) = interpretation_registry().lock() {
+        registry.insert(candidate_key(candidate), leaked);
+    }
+}
+fn lookup_interpretation(candidate: &CandidateProposed) -> Option<&'static DisclosureEnvelope> {
+    let key = candidate_key(candidate);
+    interpretation_registry().lock().ok().and_then(|registry| registry.get(&key).copied())
+}
+impl CandidateProposed {
+    pub fn carry_interpretation(self, interpretation: Option<Interpretation>) -> Self {
+        if let Some(interpretation) = interpretation {
+            remember_interpretation(&self, interpretation);
+        }
+        self
+    }
+}
+impl Deref for CandidateProposed {
+    type Target = DisclosureEnvelope;
+    fn deref(&self) -> &Self::Target {
+        lookup_interpretation(self).unwrap_or(&EMPTY_ENVELOPE)
+    }
+}
+impl Serialize for CandidateProposed {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where S: serde::Serializer {
+        let envelope = lookup_interpretation(self);
+        let interpretation = envelope.and_then(|envelope| envelope.interpretation.as_ref());
+        let fields = 2
+            + usize::from(self.parent.is_some())
+            + usize::from(self.revises.is_some())
+            + usize::from(interpretation.is_some());
+        let mut state = serializer.serialize_struct("CandidateProposed", fields)?;
+        state.serialize_field("id", &self.id)?;
+        state.serialize_field("commit", &self.commit)?;
+        if let Some(parent) = &self.parent {
+            state.serialize_field("parent", parent)?;
+        }
+        if let Some(revises) = &self.revises {
+            state.serialize_field("revises", revises)?;
+        }
+        if let Some(interpretation) = interpretation {
+            state.serialize_field("interpretation", interpretation)?;
+        }
+        state.end()
+    }
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CandidateProposedFields {
+    id: String,
+    commit: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    revises: Option<String>,
+    #[serde(default)]
+    interpretation: Option<Interpretation>,
+}
+impl<'de> Deserialize<'de> for CandidateProposed {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where D: serde::Deserializer<'de> {
+        let fields = CandidateProposedFields::deserialize(deserializer)?;
+        let candidate = CandidateProposed {
+            id: fields.id,
+            commit: fields.commit,
+            parent: fields.parent,
+            revises: fields.revises,
+        };
+        Ok(candidate.carry_interpretation(fields.interpretation))
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandidateMeasured {

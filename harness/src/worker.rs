@@ -15,6 +15,22 @@ pub struct Projection<'a> {
     pub baseline: f64,    pub scope: &'a [String],    pub task: Option<&'a [u8]>,    pub earlier: &'a [&'a Candidate],    pub revises: Option<&'a Candidate>,    pub failed_checks: &'a [FailedCheck],
     pub started: &'a str,
     pub limit: &'a str,    pub subject_file: &'a Path, }
+const INTERPRETATION_DISCLOSURE: &str = "## 解釈申告の義務\n\
+\n\
+提案を終える前に、work のルートに interpretation.json を書くこと。\n\
+これは正しさの主張ではない。指示の空白をどう埋めたかの申告である。\n\
+\n\
+- assumptions: 作業の前提。前提が崩れた場合に無効になる成果物のパスを blast に添える。指示に明記された前提は書かない\n\
+- decisions: 指示に書かれていなかったため判断で決めた箇所。decision / provenance / alternatives / whyNot を付ける。provenance は human-confirmed | ai-inferred | borrowed-convention。human-confirmed には根拠(ticket・承認・コミット)を ref に付ける。出自が曖昧なら ai-inferred\n\
+- unresolved: 判断できず未解決のまま進めた箇所。未解決は減点ではない。隠すことが違反。未解決を理由に作業を止めない\n\
+- objections: 仕様や gate 自体が誤っていると考える場合、勝手に逸脱せず反例とともに記す。異議は棄却されても記録に残る\n\
+\n\
+禁止:\n\
+- 該当がなければ空配列でよい。空欄を埋めるための創作は違反\n\
+- 推測や借用を human-confirmed と偽らない\n\
+- 申告を gate や metric の言い訳に使えない(ハーネスは申告を判定に読まない)\n\
+\n\
+形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n";
 pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
     let header = format!( "# Candidate {id}\n\
          Work directory: {work}\n\
@@ -50,6 +66,8 @@ pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
         for failure in revised.gate.iter().flat_map(|gate| &gate.failures) {
             prompt.extend_from_slice(failure.as_bytes());
             prompt.push(b'\n'); } }
+    prompt.push(b'\n');
+    prompt.extend_from_slice(INTERPRETATION_DISCLOSURE.as_bytes());
     prompt }
 fn section(prompt: &mut Vec<u8>, heading: &[u8]) { prompt.push(b'\n');
     prompt.extend_from_slice(heading);
@@ -155,6 +173,7 @@ fn collect<T>(receiver: mpsc::Receiver<T>, what: &str) -> Result<Option<T>> { ma
         Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Runner(format!("{what} panicked"))), } }
 pub fn out_of_scope(changes: &[impl AsRef<str>], universe: &[String]) -> Vec<String> {
     let mut outside: Vec<String> = changes .iter() .map(|path| path.as_ref())
+        .filter(|path| *path != "interpretation.json")
         .filter(|path| !universe.iter().any(|entry| inside(path, entry))) .map(str::to_string) .collect();
     outside.sort();
     outside }
@@ -314,7 +333,24 @@ mod tests {
              ## Revision\n\
              Revises: cand-b\n\
              Gate failures:\n\
-             broken marker present\n"
+             broken marker present\n\
+             \n\
+             ## 解釈申告の義務\n\
+             \n\
+             提案を終える前に、work のルートに interpretation.json を書くこと。\n\
+             これは正しさの主張ではない。指示の空白をどう埋めたかの申告である。\n\
+             \n\
+             - assumptions: 作業の前提。前提が崩れた場合に無効になる成果物のパスを blast に添える。指示に明記された前提は書かない\n\
+             - decisions: 指示に書かれていなかったため判断で決めた箇所。decision / provenance / alternatives / whyNot を付ける。provenance は human-confirmed | ai-inferred | borrowed-convention。human-confirmed には根拠(ticket・承認・コミット)を ref に付ける。出自が曖昧なら ai-inferred\n\
+             - unresolved: 判断できず未解決のまま進めた箇所。未解決は減点ではない。隠すことが違反。未解決を理由に作業を止めない\n\
+             - objections: 仕様や gate 自体が誤っていると考える場合、勝手に逸脱せず反例とともに記す。異議は棄却されても記録に残る\n\
+             \n\
+             禁止:\n\
+             - 該当がなければ空配列でよい。空欄を埋めるための創作は違反\n\
+             - 推測や借用を human-confirmed と偽らない\n\
+             - 申告を gate や metric の言い訳に使えない(ハーネスは申告を判定に読まない)\n\
+             \n\
+             形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n"
         );
     }
 
@@ -347,7 +383,24 @@ mod tests {
              Do not run git; the harness commits for you.\n\
              Commit subject: one Japanese sentence saying what changed\n\
              (例: 「epg example を examples/epg に追加する」)。結果報告・点数(12/12 など)・完了宣言は書かない。\n\
-             Subject file: /labs/x/worker/cand-a/subject.txt\n"
+             Subject file: /labs/x/worker/cand-a/subject.txt\n\
+             \n\
+             ## 解釈申告の義務\n\
+             \n\
+             提案を終える前に、work のルートに interpretation.json を書くこと。\n\
+             これは正しさの主張ではない。指示の空白をどう埋めたかの申告である。\n\
+             \n\
+             - assumptions: 作業の前提。前提が崩れた場合に無効になる成果物のパスを blast に添える。指示に明記された前提は書かない\n\
+             - decisions: 指示に書かれていなかったため判断で決めた箇所。decision / provenance / alternatives / whyNot を付ける。provenance は human-confirmed | ai-inferred | borrowed-convention。human-confirmed には根拠(ticket・承認・コミット)を ref に付ける。出自が曖昧なら ai-inferred\n\
+             - unresolved: 判断できず未解決のまま進めた箇所。未解決は減点ではない。隠すことが違反。未解決を理由に作業を止めない\n\
+             - objections: 仕様や gate 自体が誤っていると考える場合、勝手に逸脱せず反例とともに記す。異議は棄却されても記録に残る\n\
+             \n\
+             禁止:\n\
+             - 該当がなければ空配列でよい。空欄を埋めるための創作は違反\n\
+             - 推測や借用を human-confirmed と偽らない\n\
+             - 申告を gate や metric の言い訳に使えない(ハーネスは申告を判定に読まない)\n\
+             \n\
+             形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n"
         );
     }
 
@@ -390,7 +443,24 @@ mod tests {
              \n\
              ## Failed checks\n\
              check.two reason two\n\
-             check.one reason one\n"
+             check.one reason one\n\
+             \n\
+             ## 解釈申告の義務\n\
+             \n\
+             提案を終える前に、work のルートに interpretation.json を書くこと。\n\
+             これは正しさの主張ではない。指示の空白をどう埋めたかの申告である。\n\
+             \n\
+             - assumptions: 作業の前提。前提が崩れた場合に無効になる成果物のパスを blast に添える。指示に明記された前提は書かない\n\
+             - decisions: 指示に書かれていなかったため判断で決めた箇所。decision / provenance / alternatives / whyNot を付ける。provenance は human-confirmed | ai-inferred | borrowed-convention。human-confirmed には根拠(ticket・承認・コミット)を ref に付ける。出自が曖昧なら ai-inferred\n\
+             - unresolved: 判断できず未解決のまま進めた箇所。未解決は減点ではない。隠すことが違反。未解決を理由に作業を止めない\n\
+             - objections: 仕様や gate 自体が誤っていると考える場合、勝手に逸脱せず反例とともに記す。異議は棄却されても記録に残る\n\
+             \n\
+             禁止:\n\
+             - 該当がなければ空配列でよい。空欄を埋めるための創作は違反\n\
+             - 推測や借用を human-confirmed と偽らない\n\
+             - 申告を gate や metric の言い訳に使えない(ハーネスは申告を判定に読まない)\n\
+             \n\
+             形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n"
         );
     }
 
@@ -409,6 +479,7 @@ mod tests {
         ];
         assert_eq!(out_of_scope(&changes, &universe), ["Cargo.lock", "notes.txt", "srcevil.rs", "srcx"]);
         assert!(out_of_scope(&changes[..4], &universe).is_empty());
+        assert!(out_of_scope(&["interpretation.json"], &universe).is_empty());
     }
 
     #[test]

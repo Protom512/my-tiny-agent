@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::collections::BTreeMap;
 use harness_core::event::{ BaselineMeasured, BudgetSpent, CandidateMeasured, CandidateProposed, CandidateVerdict, Event, EventBody,
-    GenerationClosed, GenerationOpened, PromoteBlocked, ProposalRefused, RetroFailed, ReviewNotes, };
+    GenerationClosed, GenerationOpened, Interpretation, PromoteBlocked, ProposalRefused, RetroFailed, ReviewNotes, };
 use harness_core::blob::BlobStore;
 use harness_core::hash;
 use harness_core::judge::{self, BaselineStats, Judgment};
@@ -223,7 +223,7 @@ pub fn evaluate(spec_path: &Path, lab_root: &Path, commit: Option<&str>) -> Resu
     let mut state = lab.state()?;
     let generation = open_generation(&state)?.clone();
     let link = Link { parent: state.frontier.clone(), revises: None, base: generation.base_commit.clone() };
-    run_candidate(&spec, &lab, &mut state, commit, link, None, true, true, None) }
+    run_candidate(&spec, &lab, &mut state, commit, link, None, true, true, None, None) }
 pub fn revise(     spec_path: &Path,     lab_root: &Path,     commit: Option<&str>,     revises: Option<&str>,
 ) -> Result<Evaluation> { let (spec, _) = Spec::load(spec_path)?;
     let lab = Lab::new(lab_root);
@@ -239,7 +239,7 @@ pub fn revise(     spec_path: &Path,     lab_root: &Path,     commit: Option<&st
             "candidate {} is not awaiting a revision (status {:?})", target.id, target.status ))); }
     let link = Link { parent: Some(target.id.clone()),         revises: Some(target.id.clone()),
         base: target.commit.clone(),     };
-    run_candidate(&spec, &lab, &mut state, commit, link, None, true, true, None) }
+    run_candidate(&spec, &lab, &mut state, commit, link, None, true, true, None, None) }
 #[derive(Debug)]
 pub struct Proposal {
     pub candidate: String,     pub commit: String,     pub verdict: Verdict,     pub reason: Option<String>,
@@ -263,6 +263,213 @@ fn record_refusal(lab_root: &Path, reason: &str) { let lab = Lab::new(lab_root);
     let body = EventBody::ProposalRefused(ProposalRefused { reason: reason.to_string() });
     let Ok(event) = Event::with_generation(Some(generation), body) else { return };
     let _ = lab.append(&mut state, event); }
+fn remove_interpretation(path: &Path) {
+    if path.is_dir() {
+        let _ = std::fs::remove_dir_all(path);
+    } else {
+        let _ = std::fs::remove_file(path);
+    }
+}
+fn inspect_interpretation(work: &Path) -> Interpretation {
+    let path = work.join("interpretation.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Interpretation { status: "missing".into(), notes: Vec::new(), disclosure: None };
+        }
+        Err(error) => {
+            remove_interpretation(&path);
+            return Interpretation {
+                status: "invalid-schema".into(),
+                notes: vec![format!("interpretation.json could not be read: {error}")],
+                disclosure: None,
+            };
+        }
+    };
+    let parsed = serde_json::from_str::<serde_json::Value>(&text);
+    remove_interpretation(&path);
+    let value = match parsed {
+        Ok(value) => value,
+        Err(error) => {
+            return Interpretation {
+                status: "invalid-schema".into(),
+                notes: vec![format!("interpretation.json is not valid JSON: {error}")],
+                disclosure: None,
+            };
+        }
+    };
+    let (violations, notes) = validate_interpretation(&value);
+    let status = if violations.is_empty() { "present" } else { "invalid-schema" };
+    let mut all_notes = violations;
+    all_notes.extend(notes);
+    Interpretation { status: status.into(), notes: all_notes, disclosure: Some(value) }
+}
+fn line_count(text: &str) -> usize {
+    text.split('\n').count()
+}
+fn item_text<'a>(
+    object: &'a serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    label: &str,
+    violations: &mut Vec<String>,
+) -> Option<&'a str> {
+    match object.get(field) {
+        Some(serde_json::Value::String(text)) => Some(text.as_str()),
+        Some(_) => {
+            violations.push(format!("{label}.{field} must be a string"));
+            None
+        }
+        None => {
+            violations.push(format!("{label}.{field} is required"));
+            None
+        }
+    }
+}
+fn alternatives_lines(
+    object: &serde_json::Map<String, serde_json::Value>,
+    label: &str,
+    violations: &mut Vec<String>,
+) -> usize {
+    match object.get("alternatives") {
+        Some(serde_json::Value::String(text)) => line_count(text),
+        Some(serde_json::Value::Array(items)) => {
+            let mut lines = 0;
+            for (index, item) in items.iter().enumerate() {
+                match item {
+                    serde_json::Value::String(text) => lines += line_count(text),
+                    _ => violations.push(format!("{label}.alternatives[{index}] must be a string")),
+                }
+            }
+            lines
+        }
+        Some(_) => {
+            violations.push(format!("{label}.alternatives must be a string or an array of strings"));
+            0
+        }
+        None => {
+            violations.push(format!("{label}.alternatives is required"));
+            0
+        }
+    }
+}
+fn validate_item(
+    kind: &str,
+    position: usize,
+    item: &serde_json::Value,
+    violations: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) {
+    let label = format!("{kind}[{position}]");
+    let Some(object) = item.as_object() else {
+        violations.push(format!("{label} must be an object"));
+        return;
+    };
+    let mut lines = 0;
+    match kind {
+        "assumptions" => {
+            if let Some(claim) = item_text(object, "claim", &label, violations) {
+                lines += line_count(claim);
+            }
+            match object.get("blast") {
+                Some(serde_json::Value::Array(paths)) => {
+                    for (index, path) in paths.iter().enumerate() {
+                        if !path.is_string() {
+                            violations.push(format!("{label}.blast[{index}] must be a string"));
+                        }
+                    }
+                }
+                Some(_) => violations.push(format!("{label}.blast must be an array")),
+                None => violations.push(format!("{label}.blast is required")),
+            }
+        }
+        "decisions" => {
+            if let Some(decision) = item_text(object, "decision", &label, violations) {
+                lines += line_count(decision);
+            }
+            lines += alternatives_lines(object, &label, violations);
+            if let Some(why_not) = item_text(object, "whyNot", &label, violations) {
+                lines += line_count(why_not);
+            }
+            let provenance = match object.get("provenance") {
+                Some(serde_json::Value::String(value)) => Some(value.as_str()),
+                Some(_) => {
+                    violations.push(format!("{label}.provenance must be a string"));
+                    None
+                }
+                None => {
+                    violations.push(format!("{label}.provenance is required"));
+                    None
+                }
+            };
+            if let Some(provenance) = provenance {
+                if !matches!(provenance, "human-confirmed" | "ai-inferred" | "borrowed-convention") {
+                    violations.push(format!("{label}.provenance has an invalid value: {provenance}"));
+                }
+            }
+            let reference = match object.get("ref") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(text)) => Some(text.as_str()),
+                Some(_) => {
+                    violations.push(format!("{label}.ref must be a string or null"));
+                    None
+                }
+            };
+            if provenance == Some("human-confirmed")
+                && reference.is_none_or(|text| text.trim().is_empty())
+            {
+                notes.push(format!("{label}: human-confirmed に ref が無いため ai-inferred へ格下げ"));
+            }
+        }
+        "unresolved" => {
+            if let Some(text) = item_text(object, "item", &label, violations) {
+                lines += line_count(text);
+            }
+        }
+        "objections" => {
+            if let Some(claim) = item_text(object, "claim", &label, violations) {
+                lines += line_count(claim);
+            }
+            if let Some(counterexample) = item_text(object, "counterexample", &label, violations) {
+                lines += line_count(counterexample);
+            }
+        }
+        _ => {}
+    }
+    if lines > 3 {
+        violations.push(format!("{label} must be 1 to 3 lines, got {lines}"));
+    }
+}
+fn validate_interpretation(value: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let mut violations = Vec::new();
+    let mut notes = Vec::new();
+    let Some(object) = value.as_object() else {
+        violations.push("interpretation.json must be a JSON object".into());
+        return (violations, notes);
+    };
+    match object.get("schemaVersion") {
+        Some(serde_json::Value::Number(number)) if number.as_i64() == Some(1) => {}
+        Some(other) => violations.push(format!("schemaVersion must be 1, got {other}")),
+        None => violations.push("schemaVersion is required".into()),
+    }
+    let names = ["assumptions", "decisions", "unresolved", "objections"];
+    let mut counts = [0usize; 4];
+    for (index, name) in names.iter().enumerate() {
+        let Some(entry) = object.get(*name) else { continue };
+        let Some(items) = entry.as_array() else {
+            violations.push(format!("{name} must be an array"));
+            continue;
+        };
+        counts[index] = items.len();
+        for (position, item) in items.iter().enumerate() {
+            validate_item(name, position, item, &mut violations, &mut notes);
+        }
+    }
+    let total = counts[0] + counts[1] + counts[2];
+    if total > 20 {
+        violations.push(format!("assumptions + decisions + unresolved must total at most 20 items, got {total}"));
+    }
+    (violations, notes)
+}
 fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::result::Result<Proposal, ProposeError> {
     let (spec, _) = Spec::load(spec_path)?;
     let proposer = spec.proposer().map_err(|error| match error {
@@ -317,6 +524,7 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
     let proposed = (|| -> std::result::Result<Proposal, ProposeError> {
         std::fs::write(worker.join("stdout.txt"), &run.stdout)?;
         std::fs::write(worker.join("stderr.txt"), &run.stderr)?;
+        let interpretation = inspect_interpretation(&work);
         if let Some(message) =
             refusal(&run, proposer.timeout_sec, &work, &parent, &snapshot, &generation.scope.universe)?
         { return Err(ProposeError::Refused(message)); }
@@ -329,7 +537,7 @@ fn propose_once(spec_path: &Path, lab_root: &Path, task: Option<&Path>) -> std::
         let commit = git::commit_all_as(&work, &subject)?
             .ok_or_else(|| ProposeError::Refused("worker left no changes".into()))?;
         let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(candidate.clone()), false, true,
-            reviewer.as_ref())?;
+            reviewer.as_ref(), Some(interpretation))?;
         if evaluation.verdict == Verdict::RejectReview {
             return Err(ProposeError::Refused(evaluation.reason.clone()
                 .unwrap_or_else(|| crate::review::REVIEW_REFUSED_PREFIX.into()))); }
@@ -549,7 +757,7 @@ fn resume(spec_path: &Path, lab_root: &Path) -> Result<Option<Proposal>> {
         narrate(format!("run: measuring the unmeasured candidate {}", target.id));
         let link = Link { parent: target.parent.clone(), revises: target.revises.clone(), base: commit.clone() };
         let evaluation = run_candidate(&spec, &lab, &mut state, Some(&commit), link, Some(target.id.clone()), false, false,
-            reviewer.as_ref())?;
+            reviewer.as_ref(), None)?;
         return Ok(Some(Proposal { candidate: evaluation.candidate, commit, verdict: evaluation.verdict,
             reason: evaluation.reason, closed: evaluation.closed, prompt })); }
     if target.status == CandidateStatus::Measured {
@@ -639,7 +847,7 @@ fn prelude(     lab: &Lab,     state: &mut State,     generation: &Generation,  
     Ok((generation, epoch, baseline)) }
 fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     commit: Option<&str>,
     link: Link,     named: Option<String>,     apply_stop_rules: bool,     records_proposal: bool,
-    review: Option<&crate::spec::ProposerSpec>,
+    review: Option<&crate::spec::ProposerSpec>, interpretation: Option<Interpretation>,
 ) -> Result<Evaluation> {
     let generation = open_generation(state)?.clone();
     let (generation, epoch, baseline) = prelude(lab, state, &generation, spec, apply_stop_rules)?;
@@ -651,10 +859,12 @@ fn run_candidate(     spec: &Spec,     lab: &Lab,     state: &mut State,     com
         return Err(Error::Runner(format!("candidate {commit} is not a descendant of {}", link.base))); }
     let candidate = named.unwrap_or_else(|| format!("cand-{}", Uuid::new_v4().simple()));
     if records_proposal {
+        let proposed = CandidateProposed {
+            id: candidate.clone(),                 commit: commit.clone(),
+            parent: link.parent,                 revises: link.revises,
+        }.carry_interpretation(interpretation);
         lab.append(         state,         Event::with_generation(             Some(generation.id.clone()),
-            EventBody::CandidateProposed(CandidateProposed {
-                id: candidate.clone(),                 commit: commit.clone(),
-                parent: link.parent,                 revises: link.revises,             }),         )?, )?;
+            EventBody::CandidateProposed(proposed),         )?, )?;
         narrate(format!("candidate_proposed {candidate}")); }
     let measured_at = std::time::Instant::now();
     let outcome = measure::measure(spec, &lab.work(), &lab.blobs())?;
@@ -1046,6 +1256,21 @@ mod tests {
         "  findstr /C:\"## Earlier candidates\" \"%PROPOSER_PROMPT_COPY%\" >nul\r\n",
         "  if errorlevel 1 ( echo x > broken ) else ( del broken )\r\n",
         ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"interp-present\" (\r\n",
+        "  copy /Y improved.json result.json >nul\r\n",
+        "  copy /Y interp-present.json interpretation.json >nul\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"interp-downgrade\" (\r\n",
+        "  copy /Y improved.json result.json >nul\r\n",
+        "  copy /Y interp-downgrade.json interpretation.json >nul\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"interp-21\" (\r\n",
+        "  copy /Y improved.json result.json >nul\r\n",
+        "  copy /Y interp-21.json interpretation.json >nul\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"interp-only\" (\r\n",
+        "  copy /Y interp-present.json interpretation.json >nul\r\n",
+        ")\r\n",
         "echo halve ms\r\n",
         "exit /b 0\r\n"
     );
@@ -1066,6 +1291,64 @@ mod tests {
         fs::write(root.join("improved.json"), improved(50.0)).unwrap();
         fs::write(root.join("improved2.json"), improved(25.0)).unwrap();
         fs::write(root.join("regress.json"), improved(120.0)).unwrap();
+        fs::write(
+            root.join("interp-present.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1,
+                "assumptions": [{"claim": "probe assumption", "blast": ["src/lib.rs"]}],
+                "decisions": [{
+                    "decision": "probe decision",
+                    "provenance": "ai-inferred",
+                    "ref": null,
+                    "alternatives": ["other"],
+                    "whyNot": "no basis"
+                }],
+                "unresolved": [{"item": "probe unresolved"}],
+                "objections": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("interp-downgrade.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1,
+                "assumptions": [],
+                "decisions": [{
+                    "decision": "probe decision",
+                    "provenance": "human-confirmed",
+                    "alternatives": ["other"],
+                    "whyNot": "no basis"
+                }],
+                "unresolved": [],
+                "objections": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            root.join("interp-21.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schemaVersion": 1,
+                "assumptions": (0..7)
+                    .map(|index| serde_json::json!({"claim": format!("a{index:02}"), "blast": []}))
+                    .collect::<Vec<_>>(),
+                "decisions": (0..7)
+                    .map(|index| serde_json::json!({
+                        "decision": format!("d{index:02}"),
+                        "provenance": "ai-inferred",
+                        "alternatives": [],
+                        "whyNot": ""
+                    }))
+                    .collect::<Vec<_>>(),
+                "unresolved": (0..7)
+                    .map(|index| serde_json::json!({"item": format!("u{index:02}")}))
+                    .collect::<Vec<_>>(),
+                "objections": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         fs::write(root.join(".gitattributes"), "*.cmd text eol=crlf\n").unwrap();
         git::run(
             root,
@@ -1078,6 +1361,9 @@ mod tests {
                 "improved.json",
                 "improved2.json",
                 "regress.json",
+                "interp-present.json",
+                "interp-downgrade.json",
+                "interp-21.json",
                 ".gitattributes",
             ],
         )
@@ -1633,12 +1919,133 @@ mod tests {
         assert_eq!(second.verdict, Verdict::RejectMetric);
         let prompt = fs::read_to_string(&second.prompt).unwrap();
         assert!(
-            prompt.ends_with(&format!("\n## Earlier candidates\n- 1 {} keep ms=50.0\n", proposal.candidate)),
+            prompt.contains(&format!(
+                "\n## Earlier candidates\n- 1 {} keep ms=50.0\n\n## 解釈申告の義務",
+                proposal.candidate
+            )),
             "{prompt}"
         );
         let state = lab.state().unwrap();
         assert_eq!(state.candidates[&second.candidate].parent.as_deref(), Some(proposal.candidate.as_str()));
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    fn last_proposed(lab: &Lab) -> CandidateProposed {
+        let events = harness_core::log::load(&lab.events()).unwrap();
+        events.into_iter().rev().find_map(|event| match event.body {
+            EventBody::CandidateProposed(payload) => Some(payload),
+            _ => None,
+        }).unwrap()
+    }
+
+    #[test]
+    fn propose_records_interp_disclosure_and_keeps_it_out_of_the_commit() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "interp-present", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+        let proposal = propose(&spec_path, &lab, None).unwrap();
+        let lab = Lab::new(&lab);
+        let expected: serde_json::Value =
+            serde_json::from_slice(&fs::read(subject.join("interp-present.json")).unwrap()).unwrap();
+        let payload = last_proposed(&lab);
+        let interpretation = payload.interpretation.as_ref().expect("interpretation");
+        assert_eq!(interpretation.status, "present");
+        assert!(interpretation.notes.is_empty(), "{:?}", interpretation.notes);
+        assert_eq!(interpretation.disclosure.as_ref(), Some(&expected));
+        assert!(!lab.work().join("interpretation.json").exists());
+        let listed = git::run(&lab.work(), &["show", "--name-only", "--format=", &proposal.commit]).unwrap();
+        assert!(!listed.lines().any(|line| line.trim() == "interpretation.json"), "{listed}");
+        let stored = git::run(&lab.work(), &["cat-file", "-e", &format!("{}:interpretation.json", proposal.commit)]);
+        assert!(stored.is_err(), "{stored:?}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn propose_records_missing_interp_when_the_worker_writes_none() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+        propose(&spec_path, &lab, None).unwrap();
+        let lab = Lab::new(&lab);
+        let payload = last_proposed(&lab);
+        let interpretation = payload.interpretation.as_ref().expect("interpretation");
+        assert_eq!(interpretation.status, "missing");
+        assert!(interpretation.notes.is_empty(), "{:?}", interpretation.notes);
+        assert!(interpretation.disclosure.is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn propose_downgrades_human_confirmed_without_ref_in_notes_only() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "interp-downgrade", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+        propose(&spec_path, &lab, None).unwrap();
+        let lab = Lab::new(&lab);
+        let expected: serde_json::Value =
+            serde_json::from_slice(&fs::read(subject.join("interp-downgrade.json")).unwrap()).unwrap();
+        let payload = last_proposed(&lab);
+        let interpretation = payload.interpretation.as_ref().expect("interpretation");
+        assert_eq!(interpretation.status, "present");
+        assert!(
+            interpretation.notes.iter().any(|note| note.contains("ai-inferred") && note.contains("格下げ")),
+            "{:?}",
+            interpretation.notes
+        );
+        assert_eq!(interpretation.disclosure.as_ref(), Some(&expected));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn propose_marks_interp_with_21_items_invalid_schema() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "interp-21", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+        let proposal = propose(&spec_path, &lab, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        let lab = Lab::new(&lab);
+        let payload = last_proposed(&lab);
+        let interpretation = payload.interpretation.as_ref().expect("interpretation");
+        assert_eq!(interpretation.status, "invalid-schema");
+        assert!(
+            interpretation.notes.iter().any(|note| note.contains("20")),
+            "{:?}",
+            interpretation.notes
+        );
+        assert!(interpretation.disclosure.is_some());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn propose_refuses_when_the_worker_only_wrote_interp() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "interp-only", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert!(error.contains("worker left no changes"), "{error}");
+        assert!(!error.contains("out of scope"), "{error}");
+        assert!(git::is_clean(&Lab::new(&lab).work()).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1966,8 +2373,8 @@ mod tests {
         assert!(!lab.work().join("broken").exists());
         assert_eq!(state.frontier.as_deref(), Some(proposal.candidate.as_str()));
         let prompt = fs::read_to_string(&proposal.prompt).unwrap();
-        assert!(prompt.ends_with(&format!(
-            "\n## Earlier candidates\n- 1 {} revise ms=50.0\n\n## Revision\nRevises: {}\nGate failures:\nbroken marker present\n",
+        assert!(prompt.contains(&format!(
+            "\n## Earlier candidates\n- 1 {} revise ms=50.0\n\n## Revision\nRevises: {}\nGate failures:\nbroken marker present\n\n## 解釈申告の義務\n",
             original.candidate, original.candidate
         )), "{prompt}");
 
