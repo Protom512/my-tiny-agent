@@ -813,7 +813,8 @@ fn refusal(run: &crate::worker::WorkerRun, timeout_sec: u64, work: &Path, base: 
     if git::head(work)?.as_str() != base { return Ok(Some("worker moved HEAD".into())); }
     if git::snapshot_repo(work)? != *snapshot { return Ok(Some("worker edited the repository's configuration".into()));
     }
-    if !run.timed_out { let _ = std::fs::remove_file(work.join("final-report.json")); }
+    if !run.timed_out && !git::tracked(work)?.iter().any(|path| path == "final-report.json") {
+        let _ = std::fs::remove_file(work.join("final-report.json")); }
     let changes = git::changes(work)?;
     if changes.is_empty() { return Ok(Some("worker left no changes".into())); }
     let outside = crate::worker::out_of_scope(&changes, universe);
@@ -1145,6 +1146,20 @@ pub fn correct(     spec_path: &Path,     lab_root: &Path,     request: &str,   
     let keep = state.frontier.as_deref().and_then(|id| state.candidates.get(id))
         .filter(|candidate| candidate.generation == previous && candidate.status == CandidateStatus::Keep)
         .cloned();
+    let (source, base, keep_id) = match &keep {
+        Some(keep) => {
+            if !lab.work().exists() {
+                return Err(Error::Runner(format!(
+                    "{} holds no work tree to continue from",
+                    lab.work().display() ))); }
+            verify_commit(&lab.work(), &keep.commit)?;
+            (lab.archive(&previous).join("code"), keep.commit.clone(), Some(keep.id.clone())) }
+        None => {
+            let subject = lab.root().join("subject");
+            let subject = std::fs::read_to_string(&subject)?.trim().to_string();
+            let subject = PathBuf::from(subject);
+            verify_commit(&subject, &spec.generation.base_commit)?;
+            (subject, spec.generation.base_commit.clone(), None) }     };
     close(&lab, &mut state, &previous, CloseReason::Human)?;
     lab.append(&mut state, Event::new(EventBody::InstructionCorrected(
         harness_core::event::InstructionCorrected {
@@ -1161,20 +1176,7 @@ pub fn correct(     spec_path: &Path,     lab_root: &Path,     request: &str,   
             _ => None,         })
         .sum();
     let used_seconds: f64 = state.generations.values().map(|generation| generation.spent_seconds).sum();
-    let code = lab.archive(&previous).join("code");
-    let (base, keep_id) = match &keep {
-        Some(keep) => {
-            if !code.exists() {
-                return Err(Error::Runner(format!("{} holds no code to continue from", code.display()))); }
-            git::clone_at(&code, &lab.work(), &keep.commit)?;
-            (keep.commit.clone(), Some(keep.id.clone())) }
-        None => {
-            let subject = lab.root().join("subject");
-            let subject = std::fs::read_to_string(&subject)?.trim().to_string();
-            let subject = PathBuf::from(subject);
-            verify_commit(&subject, &spec.generation.base_commit)?;
-            git::clone_at(&subject, &lab.work(), &spec.generation.base_commit)?;
-            (spec.generation.base_commit.clone(), None) }     };
+    git::clone_at(&source, &lab.work(), &base)?;
     record_correction(&lab, corrections, request, grounds)?;
     let contract = std::fs::read(lab.root().join("task.md"))?;
     spec.acceptance = Some(crate::spec::AcceptanceSpec {     frozen_hash: hash::hash_parts(&[
@@ -1635,7 +1637,7 @@ mod tests {
         let base = subject_repo(&subject);
         let spec_path = root.join("spec.json");
         write_spec(&spec_path, &base);
-        let opened = init(&spec_path, &lab, &subject, None).unwrap();
+        let _opened = init(&spec_path, &lab, &subject, None).unwrap();
 
         let work = Lab::new(&lab).work();
         fs::write(work.join("result.json"), improved(50.0)).unwrap();
@@ -1680,7 +1682,7 @@ mod tests {
         let root = temp_dir();
         let subject = root.join("subject");
         let lab = root.join("lab");
-        let base = subject_repo(&subject);
+        let _base = subject_repo(&subject);
         fs::write(
             subject.join("oracle.cmd"),
             concat!(
@@ -2724,7 +2726,7 @@ mod tests {
         assert_eq!(run.results.len(), 2);
         assert_eq!(run.results[0]["verdict"], "keep");
         assert_eq!(run.results[1]["verdict"], "keep", "{:?}", run.results[1]);
-        let first = run.results[0]["candidate"].as_str().unwrap();
+        let _first = run.results[0]["candidate"].as_str().unwrap();
         let second = run.results[1]["candidate"].as_str().unwrap();
         let lab = Lab::new(&lab);
         let state = lab.state().unwrap();
@@ -3347,6 +3349,84 @@ mod tests {
         let state = Lab::new(&lab).state().unwrap();
         assert_eq!(state.generations.len(), 1);
         assert!(state.current_generation.is_none());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn correct_verifies_the_new_base_before_it_closes_the_generation() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab_path = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        init(&spec_path, &lab_path, &subject, None).unwrap();
+        let lab = Lab::new(&lab_path);
+        fs::write(
+            lab.root().join("subject"),
+            root.join("moved-away").display().to_string(),
+        )
+        .unwrap();
+
+        let error = correct(&spec_path, &lab_path, "redo", "subject moved").unwrap_err().to_string();
+        let state = lab.state().unwrap();
+        assert!(state.current_generation.is_some(), "{error}");
+        assert_eq!(state.generations.len(), 1);
+        let events = harness_core::log::load(&lab.events()).unwrap();
+        assert!(events.iter().all(|event| !matches!(event.body, EventBody::InstructionCorrected(_))));
+        assert_eq!(fs::read_to_string(lab.root().join("task.md")).unwrap_or_default(), "");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn correct_verifies_the_keep_source_before_it_closes_the_generation() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab_path = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        init(&spec_path, &lab_path, &subject, None).unwrap();
+        let lab = Lab::new(&lab_path);
+        let proposal = propose(&spec_path, &lab_path, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        fs::remove_dir_all(lab.work()).unwrap();
+
+        let error = correct(&spec_path, &lab_path, "redo", "work tree vanished").unwrap_err().to_string();
+        assert!(error.contains("no work tree"), "{error}");
+        let state = lab.state().unwrap();
+        assert!(state.current_generation.is_some(), "{error}");
+        assert_eq!(state.generations.len(), 1);
+        let events = harness_core::log::load(&lab.events()).unwrap();
+        assert!(events.iter().all(|event| !matches!(event.body, EventBody::InstructionCorrected(_))));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn propose_keeps_a_tracked_final_report_intact() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        fs::write(subject.join("final-report.json"), "{\"schemaVersion\":1}").unwrap();
+        git::run(&subject, &["add", "final-report.json"]).unwrap();
+        git::run(&subject, &["commit", "--quiet", "-m", "track the report"]).unwrap();
+        let base = git::head(&subject).unwrap();
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        init(&spec_path, &lab, &subject, None).unwrap();
+
+        let proposal = propose(&spec_path, &lab, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        let work = Lab::new(&lab).work();
+        assert!(work.join("final-report.json").exists());
+        let listed = git::run(&work, &["show", "--name-only", "--format=", &proposal.commit]).unwrap();
+        assert!(!listed.lines().any(|line| line.trim() == "final-report.json"), "{listed}");
+        let restored = fs::read_to_string(work.join("final-report.json")).unwrap();
+        assert_eq!(restored, "{\"schemaVersion\":1}");
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -347,7 +347,7 @@ mod tests {
 
     #[test]
     fn loop_usage_error_for_an_option_without_a_value() {
-        for (option, minimum) in [("--runs", 1u64), ("--wait", 0)] {
+        for (option, _minimum) in [("--runs", 1u64), ("--wait", 0)] {
             let message = match parse_args(&args(&[option]), &["--runs", "--wait", "--task"], &[]) {
                 Ok(_) => panic!("{option} without a value must not parse"),
                 Err(message) => message,
