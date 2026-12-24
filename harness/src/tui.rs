@@ -829,5 +829,8 @@ mod tests {
         assert_eq!(event_line(&event(EventBody::GenerationClosed(
             harness_core::event::GenerationClosed { reason: harness_core::state::CloseReason::Stalled }))),
             "generation_closed stalled");
+        assert_eq!(event_line(&event(EventBody::InstructionCorrected(
+            harness_core::event::InstructionCorrected { grounds: "上限が狭い".into(), request: "上限を 18 にしてよい".into() }))),
+            "instruction_corrected 上限を 18 にしてよい");
     }
 }

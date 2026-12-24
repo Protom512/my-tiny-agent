@@ -483,6 +483,43 @@ mod tests {
     }
 
     #[test]
+    fn a_correction_event_folds_wherever_it_arrives() {
+        let (mut state, _) = open();
+        baseline(&mut state);
+        apply(
+            &mut state,
+            &Event::new(EventBody::InstructionCorrected(InstructionCorrected {
+                grounds: "上限が狭い".into(),
+                request: "申告の項目上限を 18 にしてよい".into(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some("g1"));
+        assert_eq!(state.candidates.len(), 0);
+        assert_eq!(state.frontier, None);
+        apply(
+            &mut state,
+            &Event::with_generation(
+                Some("g1".into()),
+                EventBody::GenerationClosed(GenerationClosed { reason: CloseReason::Human }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        apply(
+            &mut state,
+            &Event::new(EventBody::InstructionCorrected(InstructionCorrected {
+                grounds: "計測が抜けた".into(),
+                request: "ベースラインの再計測を必ず行うこと".into(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.current_generation, None);
+    }
+
+    #[test]
     fn folds_older_logs_without_the_correction_event() {
         let raw = concat!(
             r#"{"schemaVersion":1,"eventId":"e1","at":"2024-05-01T00:00:00Z","generation":"g1","type":"generation_opened","payload":{"id":"g1","class":"tune","specHash":"s","oracleHash":"o","gateHash":"g","baseCommit":"abc","budget":{"maxIterations":10,"maxSeconds":60,"maxTokens":1000,"revisionCap":2},"scope":{"universe":["result.json"],"current":["result.json"]}}}"#,
