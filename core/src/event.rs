@@ -200,6 +200,19 @@ mod tests {
         assert_eq!(restored.interpretation.as_ref(), Some(&interpretation));
     }
     #[test]
+    fn instruction_corrected_serializes_grounded_payload_keys() {
+        let event = Event::new(EventBody::InstructionCorrected(InstructionCorrected {
+            grounds: "上限が狭い".into(),
+            request: "上限を 18 にしてよい".into(),
+        }))
+        .unwrap();
+        let value: serde_json::Value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "instruction_corrected");
+        assert_eq!(value["payload"]["grounds"], "上限が狭い");
+        assert_eq!(value["payload"]["request"], "上限を 18 にしてよい");
+    }
+
+    #[test]
     fn candidate_proposed_without_interpretation_stays_backward_compatible() {
         let old = r#"{"id":"cand-old","commit":"abc","parent":null,"revises":null}"#;
         let candidate: CandidateProposed = serde_json::from_str(old).unwrap();
