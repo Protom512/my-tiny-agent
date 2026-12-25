@@ -3324,6 +3324,65 @@ mod tests {
     }
 
     #[test]
+    fn correct_carries_the_used_tokens_into_the_next_budget() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab_path = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "improve", 30);
+        init(&spec_path, &lab_path, &subject, None).unwrap();
+        let lab = Lab::new(&lab_path);
+        let mut state = lab.state().unwrap();
+        let first = state.current_generation.clone().unwrap();
+        for (tokens_in, tokens_out) in [(300u64, 200u64), (100u64, 0u64)] {
+            lab.append(
+                &mut state,
+                Event::with_generation(
+                    Some(first.clone()),
+                    EventBody::WorkerUsage(harness_core::event::WorkerUsage {
+                        tokens_in,
+                        tokens_out,
+                        context: 0,
+                    }),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        let proposal = propose(&spec_path, &lab_path, None).unwrap();
+        assert_eq!(proposal.verdict, Verdict::Keep);
+        let corrected = correct(&spec_path, &lab_path, "tighten the budget", "tokens ran hot").unwrap();
+
+        let state = lab.state().unwrap();
+        let opened = &state.generations[corrected.generation.as_str()];
+        assert_eq!(opened.budget.max_tokens, 400);
+
+        let mut state = lab.state().unwrap();
+        let current = state.current_generation.clone().unwrap();
+        lab.append(
+            &mut state,
+            Event::with_generation(
+                Some(current),
+                EventBody::WorkerUsage(harness_core::event::WorkerUsage {
+                    tokens_in: 500,
+                    tokens_out: 500,
+                    context: 0,
+                }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let again = correct(&spec_path, &lab_path, "again", "still hot").unwrap();
+        let state = lab.state().unwrap();
+        let third = &state.generations[again.generation.as_str()];
+        assert_eq!(third.budget.max_tokens, 0);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn correct_without_a_keep_restarts_from_the_base_commit() {
         let root = temp_dir();
         let subject = root.join("subject");
