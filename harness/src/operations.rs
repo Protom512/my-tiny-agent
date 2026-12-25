@@ -825,8 +825,11 @@ fn capped(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.chars().count() <= 200 { trimmed.to_string() }
     else { trimmed.chars().take(200).collect() } }
+const FINAL_REPORT_LIMIT: u64 = 64 * 1024;
 fn final_report(work: &Path) -> Option<FinalReport> {
-    let bytes = std::fs::read(work.join("final-report.json")).ok()?;
+    let path = work.join("final-report.json");
+    if std::fs::metadata(&path).ok()?.len() > FINAL_REPORT_LIMIT { return None; }
+    let bytes = std::fs::read(&path).ok()?;
     serde_json::from_slice(&bytes).ok() }
 struct Link { parent: Option<String>,     revises: Option<String>,     base: String, }
 pub(crate) fn awaiting_revision<'a>(state: &'a State, generation: &str) -> Vec<&'a Candidate> {
@@ -1164,6 +1167,11 @@ pub fn correct(     spec_path: &Path,     lab_root: &Path,     request: &str,   
             let subject = PathBuf::from(subject);
             verify_commit(&subject, &spec.generation.base_commit)?;
             (subject, spec.generation.base_commit.clone(), None) }     };
+    let code = lab.archive(&previous).join("code");
+    if lab.work().exists() && code.exists() {
+        return Err(Error::Runner(format!(
+            "{} already holds the archived code; remove it before correcting",
+            code.display() ))); }
     close(&lab, &mut state, &previous, CloseReason::Human)?;
     lab.append(&mut state, Event::new(EventBody::InstructionCorrected(
         harness_core::event::InstructionCorrected {
@@ -1300,6 +1308,10 @@ mod tests {
         ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"giant-report\" (\r\n",
         "  echo {\"schemaVersion\":1,\"spent\":\"ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggtail-marker\",\"unfinished\":\"probe unfinished\"} > final-report.json\r\n",
+        "  ping -n 30 127.0.0.1 >nul\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"oversized-report\" (\r\n",
+        "  for /L %%i in (1,1,400) do echo {\"schemaVersion\":1,\"spent\":\"GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGG\",\"unfinished\":\"probe unfinished\"} >> final-report.json\r\n",
         "  ping -n 30 127.0.0.1 >nul\r\n",
         ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"bad-report\" (\r\n",
@@ -3408,6 +3420,32 @@ mod tests {
     }
 
     #[test]
+    fn correct_refuses_a_stale_archive_before_it_closes_the_generation() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab_path = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_spec(&spec_path, &base);
+        init(&spec_path, &lab_path, &subject, None).unwrap();
+        let lab = Lab::new(&lab_path);
+        let previous = lab.state().unwrap().current_generation.clone().unwrap();
+        let code = lab.archive(&previous).join("code");
+        fs::create_dir_all(&code).unwrap();
+
+        let error = correct(&spec_path, &lab_path, "redo", "stale archive").unwrap_err().to_string();
+        assert!(error.contains("archived code"), "{error}");
+        let state = lab.state().unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some(previous.as_str()));
+        assert_eq!(state.generations.len(), 1);
+        let events = harness_core::log::load(&lab.events()).unwrap();
+        assert!(events.iter().all(|event| !matches!(event.body, EventBody::InstructionCorrected(_))));
+        assert_eq!(fs::read_to_string(lab.root().join("task.md")).unwrap_or_default(), "");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn propose_keeps_a_tracked_final_report_intact() {
         let root = temp_dir();
         let subject = root.join("subject");
@@ -3495,6 +3533,32 @@ mod tests {
         assert_eq!(git::head(&lab.work()).unwrap(), base);
         assert!(git::is_clean(&lab.work()).unwrap());
         assert!(!lab.work().join("final-report.json").exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_oversized_final_report_keeps_the_plain_timeout_refusal() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "oversized-report", 1);
+        init(&spec_path, &lab, &subject, None).unwrap();
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert!(error.contains("worker timed out after 1s"), "{error}");
+        assert!(!error.contains("final report"), "{error}");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        let generation = state.generations.values().next().unwrap();
+        assert_eq!(generation.refusals, 1);
+        let refusal = generation.last_refusal.clone().unwrap();
+        assert!(refusal.contains("worker timed out after 1s"), "{refusal}");
+        assert!(!refusal.contains("final report"), "{refusal}");
+        assert_eq!(git::head(&lab.work()).unwrap(), base);
+        assert!(git::is_clean(&lab.work()).unwrap());
 
         fs::remove_dir_all(root).unwrap();
     }
