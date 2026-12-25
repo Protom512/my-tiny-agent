@@ -220,6 +220,8 @@ pub fn correct_command(args: &[String]) -> HResult<ExitCode> {
         Error::Runner(format!("cannot read --request file {request_path}: {error}"))     })?;
     let grounds = std::fs::read_to_string(grounds_path).map_err(|error| {
         Error::Runner(format!("cannot read --grounds file {grounds_path}: {error}"))     })?;
+    if request.trim().is_empty() { return Err(Error::Runner("--request file is empty; a correction needs request text".into())); }
+    if grounds.trim().is_empty() { return Err(Error::Runner("--grounds file is empty; a correction needs grounds text".into())); }
     let corrected = operations::correct(&spec_of(&lab), Path::new(&lab), &request, &grounds)?;
     report::write_state(Path::new(&lab))?;
     operations::flush_narration();
@@ -433,6 +435,41 @@ mod tests {
             unreadable_grounds.to_string().contains("cannot read --grounds file"),
             "{unreadable_grounds}"
         );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn correct_refuses_empty_request_and_grounds_files() {
+        let root = std::env::temp_dir().join(format!("harness-cli-correct-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("spec.json"), "{}").unwrap();
+        std::fs::write(root.join("request.txt"), "   \n").unwrap();
+        std::fs::write(root.join("grounds.txt"), "the probes mislead").unwrap();
+
+        let empty_request = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            root.join("request.txt").to_str().unwrap(),
+            "--grounds",
+            root.join("grounds.txt").to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(empty_request.to_string().contains("--request file is empty"), "{empty_request}");
+
+        std::fs::write(root.join("request.txt"), "raise the reps").unwrap();
+        std::fs::write(root.join("grounds.txt"), "").unwrap();
+        let empty_grounds = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            root.join("request.txt").to_str().unwrap(),
+            "--grounds",
+            root.join("grounds.txt").to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(empty_grounds.to_string().contains("--grounds file is empty"), "{empty_grounds}");
 
         std::fs::remove_dir_all(&root).ok();
     }

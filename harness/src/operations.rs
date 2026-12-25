@@ -795,11 +795,11 @@ fn refusal(run: &crate::worker::WorkerRun, timeout_sec: u64, work: &Path, base: 
         if let Some(report) = final_report(work) {
             let spent = capped(&report.spent);
             let unfinished = capped(&report.unfinished);
-            if !spent.is_empty() || !unfinished.is_empty() {
-                reason.push_str("; final report: spent ");
-                reason.push_str(&spent);
-                reason.push_str(" / unfinished ");
-                reason.push_str(&unfinished); } }
+            let mut parts = Vec::new();
+            if !spent.is_empty() { parts.push(format!("spent {spent}")); }
+            if !unfinished.is_empty() { parts.push(format!("unfinished {unfinished}")); }
+            if !parts.is_empty() { reason.push_str("; final report: ");
+                reason.push_str(&parts.join(" / ")); } }
         return Ok(Some(reason)); }
     if let Some(seconds) = run.silent { return Ok(Some(format!("worker was silent for {seconds}s"))); }
     if run.exit_code != Some(0) { let code = run.exit_code.map_or("unknown".to_string(), |code| code.to_string());
@@ -1308,6 +1308,10 @@ mod tests {
         ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"empty-report\" (\r\n",
         "  echo {\"schemaVersion\":1} > final-report.json\r\n",
+        "  ping -n 30 127.0.0.1 >nul\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"half-report\" (\r\n",
+        "  echo {\"schemaVersion\":1,\"spent\":\"\",\"unfinished\":\"probe unfinished\"} > final-report.json\r\n",
         "  ping -n 30 127.0.0.1 >nul\r\n",
         ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"lenient-report\" (\r\n",
@@ -3577,6 +3581,30 @@ mod tests {
         let refusal = generation.last_refusal.clone().unwrap();
         assert!(refusal.contains("final report"), "{refusal}");
         assert!(!refusal.contains("tail-marker"), "{refusal}");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_final_report_with_an_empty_field_omits_it_from_the_refusal() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "half-report", 1);
+        init(&spec_path, &lab, &subject, None).unwrap();
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert!(error.contains("worker timed out after 1s"), "{error}");
+        assert!(error.contains("; final report: unfinished probe unfinished"), "{error}");
+        assert!(!error.contains("spent"), "{error}");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        let generation = state.generations.values().next().unwrap();
+        let refusal = generation.last_refusal.clone().unwrap();
+        assert!(refusal.contains("; final report: unfinished probe unfinished"), "{refusal}");
+        assert!(!refusal.contains("spent"), "{refusal}");
 
         fs::remove_dir_all(root).unwrap();
     }
