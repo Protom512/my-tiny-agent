@@ -37,7 +37,7 @@ commands a person needs:
         delete the archives of closed generations older than DAYS (default 14) under
         <labs_parent>/.harness/labs; --dry-run only reports what it would delete
 Every lab command takes the lab as its first argument and reads the spec from the lab:
-init, baseline, evaluate, propose, revise, promote, close, measure.
+init, baseline, evaluate, propose, revise, promote, close, correct, measure.
 Hidden commands kept for scripts: sandbox <setup|teardown|status|exec>.
 A lab holds its spec, its events, and its work. Development follows one generation:
 start opens it, run proposes candidates into it, close archives it.";
@@ -131,6 +131,7 @@ pub fn evaluate_command(args: &[String]) -> HResult<ExitCode> {
     Ok(ExitCode::SUCCESS) }
 pub fn propose_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "propose", &["--task"], &[]);
+    let _run_lock = run_lock(&lab)?;
     let task = parsed.value("--task").map(PathBuf::from);
     let proposal = match operations::propose(&spec_of(&lab), Path::new(&lab), task.as_deref()) {
         Ok(proposal) => proposal,
@@ -184,6 +185,7 @@ fn run_lock(lab: &str) -> HResult<std::fs::File> {
     } }
 pub fn revise_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "revise", &["--commit", "--revises"], &[]);
+    let _run_lock = run_lock(&lab)?;
     let commit = parsed.value("--commit").map(str::to_string);
     let revises = parsed.value("--revises").map(str::to_string);
     let evaluation = operations::revise(&spec_of(&lab), Path::new(&lab), commit.as_deref(), revises.as_deref())?;
@@ -203,6 +205,30 @@ pub fn close_command(args: &[String]) -> HResult<ExitCode> { let (_parsed, lab) 
     let closed = operations::close_generation(Path::new(&lab))?;
     report::write_state(Path::new(&lab))?;
     print_json(&serde_json::json!({ "generation": closed.generation, "reason": closed.reason, "archive": closed.archive,
+    }))?;
+    Ok(ExitCode::SUCCESS) }
+pub fn correct_command(args: &[String]) -> HResult<ExitCode> {
+    let (parsed, lab) = lab!(args, "correct", &["--request", "--grounds"], &[]);
+    let lab = match one_positional(&parsed, &lab, "correct") { Ok(lab) => lab, Err(code) => return Ok(code) };
+    lab_of(&lab)?;
+    let _run_lock = run_lock(&lab)?;
+    let request_path = parsed.value("--request")
+        .ok_or_else(|| Error::Runner("harness correct needs --request <file>".into()))?;
+    let grounds_path = parsed.value("--grounds")
+        .ok_or_else(|| Error::Runner("harness correct needs --grounds <file>".into()))?;
+    let request = std::fs::read_to_string(request_path).map_err(|error| {
+        Error::Runner(format!("cannot read --request file {request_path}: {error}"))     })?;
+    let grounds = std::fs::read_to_string(grounds_path).map_err(|error| {
+        Error::Runner(format!("cannot read --grounds file {grounds_path}: {error}"))     })?;
+    if request.trim().is_empty() { return Err(Error::Runner("--request file is empty; a correction needs request text".into())); }
+    if grounds.trim().is_empty() { return Err(Error::Runner("--grounds file is empty; a correction needs grounds text".into())); }
+    let corrected = operations::correct(&spec_of(&lab), Path::new(&lab), &request, &grounds)?;
+    report::write_state(Path::new(&lab))?;
+    operations::flush_narration();
+    print_json(&serde_json::json!({
+        "generation": corrected.generation,
+        "base": corrected.base,
+        "keep": corrected.keep,
     }))?;
     Ok(ExitCode::SUCCESS) }
 pub fn retro_command(args: &[String]) -> HResult<ExitCode> {
@@ -326,7 +352,7 @@ mod tests {
 
     #[test]
     fn loop_usage_error_for_an_option_without_a_value() {
-        for (option, minimum) in [("--runs", 1u64), ("--wait", 0)] {
+        for (option, _minimum) in [("--runs", 1u64), ("--wait", 0)] {
             let message = match parse_args(&args(&[option]), &["--runs", "--wait", "--task"], &[]) {
                 Ok(_) => panic!("{option} without a value must not parse"),
                 Err(message) => message,
@@ -365,6 +391,167 @@ mod tests {
         std::fs::write(&marker, "   \n").unwrap();
         assert_eq!(auto_promote_subject(lab.to_str().unwrap()), None);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn correct_reads_request_and_grounds_from_files() {
+        let root = std::env::temp_dir().join(format!("harness-cli-correct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("spec.json"), "{}").unwrap();
+
+        let missing_grounds = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            root.join("request.txt").to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(missing_grounds.to_string().contains("--grounds"), "{missing_grounds}");
+
+        let unreadable_request = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            root.join("request.txt").to_str().unwrap(),
+            "--grounds",
+            root.join("grounds.txt").to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(
+            unreadable_request.to_string().contains("cannot read --request file"),
+            "{unreadable_request}"
+        );
+
+        std::fs::write(root.join("request.txt"), "raise the reps").unwrap();
+        let unreadable_grounds = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            root.join("request.txt").to_str().unwrap(),
+            "--grounds",
+            root.join("grounds.txt").to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(
+            unreadable_grounds.to_string().contains("cannot read --grounds file"),
+            "{unreadable_grounds}"
+        );
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn correct_refuses_empty_request_and_grounds_files() {
+        let root = std::env::temp_dir().join(format!("harness-cli-correct-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("spec.json"), "{}").unwrap();
+        std::fs::write(root.join("request.txt"), "   \n").unwrap();
+        std::fs::write(root.join("grounds.txt"), "the probes mislead").unwrap();
+
+        let empty_request = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            root.join("request.txt").to_str().unwrap(),
+            "--grounds",
+            root.join("grounds.txt").to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(empty_request.to_string().contains("--request file is empty"), "{empty_request}");
+
+        std::fs::write(root.join("request.txt"), "raise the reps").unwrap();
+        std::fs::write(root.join("grounds.txt"), "").unwrap();
+        let empty_grounds = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            root.join("request.txt").to_str().unwrap(),
+            "--grounds",
+            root.join("grounds.txt").to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(empty_grounds.to_string().contains("--grounds file is empty"), "{empty_grounds}");
+
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn correct_refuses_while_a_run_holds_the_lock() {
+        let root = std::env::temp_dir().join(format!("harness-cli-correct-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("spec.json"), "{}").unwrap();
+        let request = root.join("request.txt");
+        std::fs::write(&request, "raise the reps").unwrap();
+        let grounds = root.join("grounds.txt");
+        std::fs::write(&grounds, "the probes mislead").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lab.join("run.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+
+        let error = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            request.to_str().unwrap(),
+            "--grounds",
+            grounds.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(error.to_string().contains("already being run"), "{error}");
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn propose_refuses_while_a_run_holds_the_lock() {
+        let root = std::env::temp_dir().join(format!("harness-cli-propose-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("spec.json"), "{}").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lab.join("run.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+
+        let error = propose_command(&args(&[lab.to_str().unwrap()])).unwrap_err();
+        assert!(error.to_string().contains("already being run"), "{error}");
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revise_refuses_while_a_run_holds_the_lock() {
+        let root = std::env::temp_dir().join(format!("harness-cli-revise-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("spec.json"), "{}").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lab.join("run.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+
+        let error = revise_command(&args(&[lab.to_str().unwrap()])).unwrap_err();
+        assert!(error.to_string().contains("already being run"), "{error}");
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -31,6 +31,12 @@ const INTERPRETATION_DISCLOSURE: &str = "## 解釈申告の義務\n\
 - 申告を gate や metric の言い訳に使えない(ハーネスは申告を判定に読まない)\n\
 \n\
 形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n";
+const FINAL_REPORT_DISCLOSURE: &str = "## 最終申告\n\
+\n\
+締切までに終わらない見込みのときは、締切が来るより前に work の直下へ final-report.json を書くこと。\n\
+形式: {\"schemaVersion\": 1, \"spent\": \"使った時間の使途\", \"unfinished\": \"終わらなかった理由\"}\n\
+申告はタイムアウト拒否の記録に spent と unfinished として残る。\n\
+終わる見込みがあるなら書かない。申告のために作業を止めない。\n";
 pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
     let header = format!( "# Candidate {id}\n\
          Work directory: {work}\n\
@@ -68,6 +74,8 @@ pub fn prompt(projection: &Projection) -> Vec<u8> { let p = projection;
             prompt.push(b'\n'); } }
     prompt.push(b'\n');
     prompt.extend_from_slice(INTERPRETATION_DISCLOSURE.as_bytes());
+    prompt.push(b'\n');
+    prompt.extend_from_slice(FINAL_REPORT_DISCLOSURE.as_bytes());
     prompt }
 fn section(prompt: &mut Vec<u8>, heading: &[u8]) { prompt.push(b'\n');
     prompt.extend_from_slice(heading);
@@ -350,8 +358,17 @@ mod tests {
              - 推測や借用を human-confirmed と偽らない\n\
              - 申告を gate や metric の言い訳に使えない(ハーネスは申告を判定に読まない)\n\
              \n\
-             形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n"
+             形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n\
+             \n\
+             ## 最終申告\n\
+             \n\
+             締切までに終わらない見込みのときは、締切が来るより前に work の直下へ final-report.json を書くこと。\n\
+             形式: {\"schemaVersion\": 1, \"spent\": \"使った時間の使途\", \"unfinished\": \"終わらなかった理由\"}\n\
+             申告はタイムアウト拒否の記録に spent と unfinished として残る。\n\
+             終わる見込みがあるなら書かない。申告のために作業を止めない。\n"
+
         );
+
     }
 
     #[test]
@@ -400,8 +417,17 @@ mod tests {
              - 推測や借用を human-confirmed と偽らない\n\
              - 申告を gate や metric の言い訳に使えない(ハーネスは申告を判定に読まない)\n\
              \n\
-             形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n"
+             形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n\
+             \n\
+             ## 最終申告\n\
+             \n\
+             締切までに終わらない見込みのときは、締切が来るより前に work の直下へ final-report.json を書くこと。\n\
+             形式: {\"schemaVersion\": 1, \"spent\": \"使った時間の使途\", \"unfinished\": \"終わらなかった理由\"}\n\
+             申告はタイムアウト拒否の記録に spent と unfinished として残る。\n\
+             終わる見込みがあるなら書かない。申告のために作業を止めない。\n"
+
         );
+
     }
 
     #[test]
@@ -460,8 +486,17 @@ mod tests {
              - 推測や借用を human-confirmed と偽らない\n\
              - 申告を gate や metric の言い訳に使えない(ハーネスは申告を判定に読まない)\n\
              \n\
-             形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n"
+             形式: assumptions + decisions + unresolved の合計 20 項目以内。各項目 1〜3 行。\n\
+             \n\
+             ## 最終申告\n\
+             \n\
+             締切までに終わらない見込みのときは、締切が来るより前に work の直下へ final-report.json を書くこと。\n\
+             形式: {\"schemaVersion\": 1, \"spent\": \"使った時間の使途\", \"unfinished\": \"終わらなかった理由\"}\n\
+             申告はタイムアウト拒否の記録に spent と unfinished として残る。\n\
+             終わる見込みがあるなら書かない。申告のために作業を止めない。\n"
+
         );
+
     }
 
     #[test]

@@ -581,6 +581,7 @@ fn event_line(event: &Event) -> String {
         EventBody::RetroFailed(payload) => format!("retro_failed {}", payload.reason),
         EventBody::WorkerUsage(payload) => format!("worker_usage in {} out {} context {}",
             payload.tokens_in, payload.tokens_out, payload.context),
+        EventBody::InstructionCorrected(payload) => format!("instruction_corrected {}", payload.request),
     }
 }
 
@@ -828,5 +829,8 @@ mod tests {
         assert_eq!(event_line(&event(EventBody::GenerationClosed(
             harness_core::event::GenerationClosed { reason: harness_core::state::CloseReason::Stalled }))),
             "generation_closed stalled");
+        assert_eq!(event_line(&event(EventBody::InstructionCorrected(
+            harness_core::event::InstructionCorrected { grounds: "上限が狭い".into(), request: "上限を 18 にしてよい".into() }))),
+            "instruction_corrected 上限を 18 にしてよい");
     }
 }

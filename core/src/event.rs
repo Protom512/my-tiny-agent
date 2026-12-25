@@ -22,7 +22,8 @@ pub enum EventBody { GenerationOpened(GenerationOpened),     GenerationClosed(Ge
     CandidateMeasured(CandidateMeasured),     CandidateVerdict(CandidateVerdict),
     BudgetSpent(BudgetSpent),     ScopeChanged(ScopeChanged),     ProposalRefused(ProposalRefused),
     RetroFailed(RetroFailed),     WorkerUsage(WorkerUsage),
-    PromoteBlocked(PromoteBlocked),     ReviewNotes(ReviewNotes), }
+    PromoteBlocked(PromoteBlocked),     ReviewNotes(ReviewNotes),
+    InstructionCorrected(InstructionCorrected), }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerationOpened {
@@ -170,6 +171,9 @@ pub struct ReviewNotes { pub id: String,     pub reason: String, }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerUsage { pub tokens_in: u64,     pub tokens_out: u64,     pub context: u64, }
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstructionCorrected { pub grounds: String,     pub request: String, }
 impl Event { pub fn new(body: EventBody) -> Result<Self> { Self::with_generation(None, body) }
     pub fn with_generation(generation: Option<String>, body: EventBody) -> Result<Self> { Ok(Self {
             schema_version: EVENT_SCHEMA_VERSION,             event_id: Uuid::new_v4().to_string(),
@@ -195,6 +199,19 @@ mod tests {
         let restored: CandidateProposed = serde_json::from_str(&text).unwrap();
         assert_eq!(restored.interpretation.as_ref(), Some(&interpretation));
     }
+    #[test]
+    fn instruction_corrected_serializes_grounded_payload_keys() {
+        let event = Event::new(EventBody::InstructionCorrected(InstructionCorrected {
+            grounds: "上限が狭い".into(),
+            request: "上限を 18 にしてよい".into(),
+        }))
+        .unwrap();
+        let value: serde_json::Value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["type"], "instruction_corrected");
+        assert_eq!(value["payload"]["grounds"], "上限が狭い");
+        assert_eq!(value["payload"]["request"], "上限を 18 にしてよい");
+    }
+
     #[test]
     fn candidate_proposed_without_interpretation_stays_backward_compatible() {
         let old = r#"{"id":"cand-old","commit":"abc","parent":null,"revises":null}"#;

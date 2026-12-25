@@ -100,15 +100,16 @@ pub fn apply(state: &mut State, event: &Event) -> crate::Result<()> { match &eve
         EventBody::ProposalRefused(payload) => { let generation = open_generation_mut(state, event)?;
             generation.refusals += 1;
             generation.last_refusal = Some(payload.reason.clone()); }
-        EventBody::RetroFailed(payload) => { if let Some(id) = event.generation.as_deref() {
-            if let Some(generation) = state.generations.get_mut(id) {
-                generation.retro_failed = Some(payload.reason.clone()); } } }
+        EventBody::RetroFailed(payload) => { if let Some(id) = event.generation.as_deref()
+            && let Some(generation) = state.generations.get_mut(id) {
+                generation.retro_failed = Some(payload.reason.clone()); } }
         EventBody::WorkerUsage(_) => {}
         EventBody::PromoteBlocked(_) => {}
         EventBody::ReviewNotes(payload) => { open_generation(state, event)?;
             let generation_id = event.generation.clone().expect("checked");
             let candidate = candidate_mut(state, &payload.id, &generation_id)?;
-            candidate.review_notes = Some(payload.reason.clone()); } }
+            candidate.review_notes = Some(payload.reason.clone()); }
+        EventBody::InstructionCorrected(_) => {} }
     Ok(()) }
 fn open_generation<'a>(state: &'a State, event: &Event) -> crate::Result<&'a Generation> { let id =
         event.generation.as_deref().ok_or_else(|| crate::Error::State("event has no generation".into()))?;
@@ -479,5 +480,88 @@ mod tests {
             .unwrap(),
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_correction_event_folds_wherever_it_arrives() {
+        let (mut state, _) = open();
+        baseline(&mut state);
+        apply(
+            &mut state,
+            &Event::new(EventBody::InstructionCorrected(InstructionCorrected {
+                grounds: "上限が狭い".into(),
+                request: "申告の項目上限を 18 にしてよい".into(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some("g1"));
+        assert_eq!(state.candidates.len(), 0);
+        assert_eq!(state.frontier, None);
+        apply(
+            &mut state,
+            &Event::with_generation(
+                Some("g1".into()),
+                EventBody::GenerationClosed(GenerationClosed { reason: CloseReason::Human }),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        apply(
+            &mut state,
+            &Event::new(EventBody::InstructionCorrected(InstructionCorrected {
+                grounds: "計測が抜けた".into(),
+                request: "ベースラインの再計測を必ず行うこと".into(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(state.current_generation, None);
+    }
+
+    #[test]
+    fn folds_older_logs_without_the_correction_event() {
+        let raw = concat!(
+            r#"{"schemaVersion":1,"eventId":"e1","at":"2024-05-01T00:00:00Z","generation":"g1","type":"generation_opened","payload":{"id":"g1","class":"tune","specHash":"s","oracleHash":"o","gateHash":"g","baseCommit":"abc","budget":{"maxIterations":10,"maxSeconds":60,"maxTokens":1000,"revisionCap":2},"scope":{"universe":["result.json"],"current":["result.json"]}}}"#,
+            '\n'
+        );
+        let dir = std::env::temp_dir().join(format!("harness-fold-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        std::fs::write(&path, raw).unwrap();
+        let state = crate::log::load_state(&path).unwrap();
+        assert_eq!(state.current_generation.as_deref().map(str::to_string), Some("g1".into()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_correction_between_generations_folds_from_the_log() {
+        let raw = concat!(
+            r#"{"schemaVersion":1,"eventId":"e1","at":"2024-05-01T00:00:00Z","generation":"g1","type":"generation_opened","payload":{"id":"g1","class":"tune","specHash":"s","oracleHash":"o","gateHash":"g","baseCommit":"abc","budget":{"maxIterations":10,"maxSeconds":60,"maxTokens":1000,"revisionCap":2},"scope":{"universe":["result.json"],"current":["result.json"]}}}"#,
+            '\n',
+            r#"{"schemaVersion":1,"eventId":"e2","at":"2024-05-01T00:01:00Z","generation":"g1","type":"generation_closed","payload":{"reason":"human"}}"#,
+            '\n',
+            r#"{"schemaVersion":1,"eventId":"e3","at":"2024-05-01T00:02:00Z","type":"instruction_corrected","payload":{"grounds":"上限が狭い","request":"申告の項目上限を 18 にしてよい"}}"#,
+            '\n',
+            r#"{"schemaVersion":1,"eventId":"e4","at":"2024-05-01T00:03:00Z","generation":"g2","type":"generation_opened","payload":{"id":"g2","class":"tune","specHash":"s2","oracleHash":"o2","gateHash":"g2","baseCommit":"abc","budget":{"maxIterations":10,"maxSeconds":60,"maxTokens":1000,"revisionCap":2},"scope":{"universe":["result.json"],"current":["result.json"]}}}"#,
+            '\n'
+        );
+        let dir = std::env::temp_dir().join(format!("harness-fold-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        std::fs::write(&path, raw).unwrap();
+        let events = crate::log::load(&path).unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(events[2].generation.is_none());
+        assert!(matches!(&events[2].body,
+            EventBody::InstructionCorrected(payload)
+            if payload.grounds == "上限が狭い" && payload.request == "申告の項目上限を 18 にしてよい"));
+        let state = crate::log::load_state(&path).unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some("g2"));
+        assert!(state.generations.contains_key("g1"));
+        assert!(state.generations["g1"].closed_at.is_some());
+        assert_eq!(state.frontier, None);
+        assert!(state.candidates.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
