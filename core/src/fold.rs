@@ -533,4 +533,35 @@ mod tests {
         assert_eq!(state.current_generation.as_deref().map(str::to_string), Some("g1".into()));
         std::fs::remove_dir_all(dir).unwrap();
     }
+
+    #[test]
+    fn a_correction_between_generations_folds_from_the_log() {
+        let raw = concat!(
+            r#"{"schemaVersion":1,"eventId":"e1","at":"2024-05-01T00:00:00Z","generation":"g1","type":"generation_opened","payload":{"id":"g1","class":"tune","specHash":"s","oracleHash":"o","gateHash":"g","baseCommit":"abc","budget":{"maxIterations":10,"maxSeconds":60,"maxTokens":1000,"revisionCap":2},"scope":{"universe":["result.json"],"current":["result.json"]}}}"#,
+            '\n',
+            r#"{"schemaVersion":1,"eventId":"e2","at":"2024-05-01T00:01:00Z","generation":"g1","type":"generation_closed","payload":{"reason":"human"}}"#,
+            '\n',
+            r#"{"schemaVersion":1,"eventId":"e3","at":"2024-05-01T00:02:00Z","type":"instruction_corrected","payload":{"grounds":"上限が狭い","request":"申告の項目上限を 18 にしてよい"}}"#,
+            '\n',
+            r#"{"schemaVersion":1,"eventId":"e4","at":"2024-05-01T00:03:00Z","generation":"g2","type":"generation_opened","payload":{"id":"g2","class":"tune","specHash":"s2","oracleHash":"o2","gateHash":"g2","baseCommit":"abc","budget":{"maxIterations":10,"maxSeconds":60,"maxTokens":1000,"revisionCap":2},"scope":{"universe":["result.json"],"current":["result.json"]}}}"#,
+            '\n'
+        );
+        let dir = std::env::temp_dir().join(format!("harness-fold-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        std::fs::write(&path, raw).unwrap();
+        let events = crate::log::load(&path).unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(events[2].generation.is_none());
+        assert!(matches!(&events[2].body,
+            EventBody::InstructionCorrected(payload)
+            if payload.grounds == "上限が狭い" && payload.request == "申告の項目上限を 18 にしてよい"));
+        let state = crate::log::load_state(&path).unwrap();
+        assert_eq!(state.current_generation.as_deref(), Some("g2"));
+        assert!(state.generations.contains_key("g1"));
+        assert!(state.generations["g1"].closed_at.is_some());
+        assert_eq!(state.frontier, None);
+        assert!(state.candidates.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
