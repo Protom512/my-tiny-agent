@@ -793,13 +793,13 @@ fn refusal(run: &crate::worker::WorkerRun, timeout_sec: u64, work: &Path, base: 
     if run.timed_out {
         let mut reason = format!("worker timed out after {timeout_sec}s");
         if let Some(report) = final_report(work) {
-            let spent = report.spent.trim();
-            let unfinished = report.unfinished.trim();
+            let spent = capped(&report.spent);
+            let unfinished = capped(&report.unfinished);
             if !spent.is_empty() || !unfinished.is_empty() {
                 reason.push_str("; final report: spent ");
-                reason.push_str(spent);
+                reason.push_str(&spent);
                 reason.push_str(" / unfinished ");
-                reason.push_str(unfinished); } }
+                reason.push_str(&unfinished); } }
         return Ok(Some(reason)); }
     if let Some(seconds) = run.silent { return Ok(Some(format!("worker was silent for {seconds}s"))); }
     if run.exit_code != Some(0) { let code = run.exit_code.map_or("unknown".to_string(), |code| code.to_string());
@@ -821,6 +821,10 @@ fn refusal(run: &crate::worker::WorkerRun, timeout_sec: u64, work: &Path, base: 
     Ok((!outside.is_empty()).then(|| format!("worker edited out of scope: {}", outside.join(", ")))) }
 #[derive(serde::Deserialize)]
 struct FinalReport { #[serde(default)] spent: String,     #[serde(default)] unfinished: String, }
+fn capped(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= 200 { trimmed.to_string() }
+    else { trimmed.chars().take(200).collect() } }
 fn final_report(work: &Path) -> Option<FinalReport> {
     let bytes = std::fs::read(work.join("final-report.json")).ok()?;
     serde_json::from_slice(&bytes).ok() }
@@ -1292,6 +1296,10 @@ mod tests {
         "if \"%PROPOSER_MODE%\" == \"sleep\" ping -n 30 127.0.0.1 >nul\r\n",
         "if \"%PROPOSER_MODE%\" == \"final-report\" (\r\n",
         "  echo {\"schemaVersion\":1,\"spent\":\"probe spent\",\"unfinished\":\"probe unfinished\"} > final-report.json\r\n",
+        "  ping -n 30 127.0.0.1 >nul\r\n",
+        ")\r\n",
+        "if \"%PROPOSER_MODE%\" == \"giant-report\" (\r\n",
+        "  echo {\"schemaVersion\":1,\"spent\":\"ggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggtail-marker\",\"unfinished\":\"probe unfinished\"} > final-report.json\r\n",
         "  ping -n 30 127.0.0.1 >nul\r\n",
         ")\r\n",
         "if \"%PROPOSER_MODE%\" == \"bad-report\" (\r\n",
@@ -3535,6 +3543,40 @@ mod tests {
         assert!(!refusal.contains("final report"), "{refusal}");
         assert_eq!(git::head(&lab.work()).unwrap(), base);
         assert!(git::is_clean(&lab.work()).unwrap());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn capped_trims_and_clamps_the_report_fields() {
+        assert_eq!(capped("  padded  "), "padded");
+        assert_eq!(capped(&"g".repeat(200)), "g".repeat(200));
+        let value = capped(&format!("{}tail-marker", "g".repeat(300)));
+        assert_eq!(value.chars().count(), 200);
+        assert!(!value.contains("tail-marker"));
+    }
+
+    #[test]
+    fn a_giant_final_report_is_capped_in_the_refusal_reason() {
+        let root = temp_dir();
+        let subject = root.join("subject");
+        let lab = root.join("lab");
+        let base = subject_repo(&subject);
+        let spec_path = root.join("spec.json");
+        write_proposer_spec(&spec_path, &base, "giant-report", 1);
+        init(&spec_path, &lab, &subject, None).unwrap();
+
+        let error = propose(&spec_path, &lab, None).unwrap_err().to_string();
+        assert!(error.contains("worker timed out after 1s"), "{error}");
+        assert!(error.contains("final report"), "{error}");
+        assert!(error.contains(&"g".repeat(200)), "{error}");
+        assert!(!error.contains("tail-marker"), "{error}");
+        let lab = Lab::new(&lab);
+        let state = lab.state().unwrap();
+        let generation = state.generations.values().next().unwrap();
+        let refusal = generation.last_refusal.clone().unwrap();
+        assert!(refusal.contains("final report"), "{refusal}");
+        assert!(!refusal.contains("tail-marker"), "{refusal}");
 
         fs::remove_dir_all(root).unwrap();
     }

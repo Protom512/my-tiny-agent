@@ -209,6 +209,7 @@ pub fn correct_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "correct", &["--request", "--grounds"], &[]);
     let lab = match one_positional(&parsed, &lab, "correct") { Ok(lab) => lab, Err(code) => return Ok(code) };
     lab_of(&lab)?;
+    let _run_lock = run_lock(&lab)?;
     let request_path = parsed.value("--request")
         .ok_or_else(|| Error::Runner("harness correct needs --request <file>".into()))?;
     let grounds_path = parsed.value("--grounds")
@@ -432,6 +433,40 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn correct_refuses_while_a_run_holds_the_lock() {
+        let root = std::env::temp_dir().join(format!("harness-cli-correct-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("spec.json"), "{}").unwrap();
+        let request = root.join("request.txt");
+        std::fs::write(&request, "raise the reps").unwrap();
+        let grounds = root.join("grounds.txt");
+        std::fs::write(&grounds, "the probes mislead").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lab.join("run.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+
+        let error = correct_command(&args(&[
+            lab.to_str().unwrap(),
+            "--request",
+            request.to_str().unwrap(),
+            "--grounds",
+            grounds.to_str().unwrap(),
+        ]))
+        .unwrap_err();
+        assert!(error.to_string().contains("already being run"), "{error}");
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
