@@ -131,6 +131,7 @@ pub fn evaluate_command(args: &[String]) -> HResult<ExitCode> {
     Ok(ExitCode::SUCCESS) }
 pub fn propose_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "propose", &["--task"], &[]);
+    let _run_lock = run_lock(&lab)?;
     let task = parsed.value("--task").map(PathBuf::from);
     let proposal = match operations::propose(&spec_of(&lab), Path::new(&lab), task.as_deref()) {
         Ok(proposal) => proposal,
@@ -184,6 +185,7 @@ fn run_lock(lab: &str) -> HResult<std::fs::File> {
     } }
 pub fn revise_command(args: &[String]) -> HResult<ExitCode> {
     let (parsed, lab) = lab!(args, "revise", &["--commit", "--revises"], &[]);
+    let _run_lock = run_lock(&lab)?;
     let commit = parsed.value("--commit").map(str::to_string);
     let revises = parsed.value("--revises").map(str::to_string);
     let evaluation = operations::revise(&spec_of(&lab), Path::new(&lab), commit.as_deref(), revises.as_deref())?;
@@ -463,6 +465,52 @@ mod tests {
             grounds.to_str().unwrap(),
         ]))
         .unwrap_err();
+        assert!(error.to_string().contains("already being run"), "{error}");
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn propose_refuses_while_a_run_holds_the_lock() {
+        let root = std::env::temp_dir().join(format!("harness-cli-propose-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("spec.json"), "{}").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lab.join("run.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+
+        let error = propose_command(&args(&[lab.to_str().unwrap()])).unwrap_err();
+        assert!(error.to_string().contains("already being run"), "{error}");
+
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn revise_refuses_while_a_run_holds_the_lock() {
+        let root = std::env::temp_dir().join(format!("harness-cli-revise-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let lab = root.join("lab");
+        std::fs::create_dir_all(&lab).unwrap();
+        std::fs::write(lab.join("spec.json"), "{}").unwrap();
+
+        let held = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(lab.join("run.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+
+        let error = revise_command(&args(&[lab.to_str().unwrap()])).unwrap_err();
         assert!(error.to_string().contains("already being run"), "{error}");
 
         drop(held);
